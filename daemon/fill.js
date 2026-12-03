@@ -1,4 +1,4 @@
-// Claude Browser: "Fill this form" for the window mode toolbar.
+// Sidepick: "Fill this form" for the window mode toolbar.
 // Fills the visible fields of a form with realistic test data that passes the
 // usual checks (phone numbers, IBANs with a valid checksum, Luhn-valid test card
 // numbers, postal codes…), or with long text to test overflow, or clears them.

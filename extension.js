@@ -1,4 +1,4 @@
-// Claude Browser — editor side. Starts the shared engine (Chrome runs as its
+// Sidepick — editor side. Starts the shared engine (Chrome runs as its
 // own window next to the editor), and turns element picks made in that window
 // into Claude Code prompt context.
 "use strict";
@@ -8,7 +8,7 @@ const fs = require("fs");
 const path = require("path");
 const os = require("os");
 const { execFileSync } = require("child_process");
-const { ensureEngine, stopEngine, writeConfig, HOME } = require("./daemon/launcher.js");
+const { ensureEngine, stopEngine, migrateLegacyHome, writeConfig, HOME } = require("./daemon/launcher.js");
 
 // A small log of what the editor side does (bridge, picks, mentions), next to
 // the engine's own log, for troubleshooting.
@@ -25,7 +25,7 @@ let engine = null;
 let ensuring = null;
 
 function cfg() {
-  return vscode.workspace.getConfiguration("claudeBrowser");
+  return vscode.workspace.getConfiguration("sidepick");
 }
 
 // Prefer a real Node; fall back to the editor's own runtime.
@@ -93,7 +93,7 @@ function connectBridge() {
         } else if (msg.t === "picked") {
           xlog("picked", msg.kind || "element", msg.id || "", msg.requester === b.id ? "for this window" : `for ${msg.requester} (this window is ${b.id})`);
           if (msg.requester === b.id) onPick(msg).catch(err => xlog("pick failed", err));
-        } else if (msg.t === "toast" && msg.text && vscode.window.state.focused) vscode.window.setStatusBarMessage(`Claude Browser: ${msg.text}`, 5000);
+        } else if (msg.t === "toast" && msg.text && vscode.window.state.focused) vscode.window.setStatusBarMessage(`Sidepick: ${msg.text}`, 5000);
       });
       ws.on("close", () => {
         if (bridge === b) bridge = null;
@@ -233,7 +233,7 @@ async function replayFocus() {
 // line when known). Claude Code's extension can only @-mention files, so the
 // card is written to a small file and that file is mentioned: it works for any
 // site and any project, in VS Code and Cursor, with no tool call.
-const PICKS_DIR = path.join(os.homedir(), ".claude-browser", "picks");
+const PICKS_DIR = path.join(HOME, "picks");
 
 function writePickFile(name, text) {
   fs.mkdirSync(PICKS_DIR, { recursive: true });
@@ -356,17 +356,17 @@ async function onPick(pick) {
 }
 
 // ---------- MCP registration with Claude Code ----------
-// Claude Code is pointed at a small file in ~/.claude-browser that loads the
+// Claude Code is pointed at a small file in ~/.sidepick that loads the
 // MCP server of whatever version is installed, so the registration survives
 // extension updates (each version lives in its own folder).
 const MCP_SHIM = path.join(HOME, "mcp-server.js");
 function writeMcpShim(extPath) {
-  const body = `// Written by the Claude Browser extension: runs the MCP server of the installed version.\n"use strict";\nrequire(${JSON.stringify(path.join(extPath, "mcp", "server.js"))});\n`;
+  const body = `// Written by the Sidepick extension: runs the MCP server of the installed version.\n"use strict";\nrequire(${JSON.stringify(path.join(extPath, "mcp", "server.js"))});\n`;
   try {
     fs.mkdirSync(HOME, { recursive: true });
     if (!fs.existsSync(MCP_SHIM) || fs.readFileSync(MCP_SHIM, "utf8") !== body) fs.writeFileSync(MCP_SHIM, body);
   } catch (e) {
-    console.error("[claude-browser]", e);
+    console.error("[sidepick]", e);
   }
 }
 
@@ -386,10 +386,12 @@ function claudeCli() {
   return "claude";
 }
 
-function mcpRegistered() {
+// The name the MCP server was registered under before 0.35 ("Claude Browser").
+const LEGACY_MCP = "claude-browser";
+function mcpRegistered(name = "sidepick") {
   try {
     const conf = JSON.parse(fs.readFileSync(path.join(os.homedir(), ".claude.json"), "utf8"));
-    return !!(conf.mcpServers && conf.mcpServers["claude-browser"]);
+    return !!(conf.mcpServers && conf.mcpServers[name]);
   } catch {
     return false;
   }
@@ -399,11 +401,12 @@ function registerMcp() {
   const { nodePath } = nodeRuntime();
   const cli = claudeCli();
   const q = s => (process.platform === "win32" ? `"${s}"` : `'${s.replace(/'/g, "'\\''")}'`);
-  const t = vscode.window.createTerminal("Claude Browser MCP");
+  const t = vscode.window.createTerminal("Sidepick MCP");
   t.show();
-  const rm = process.platform === "win32" ? `& ${q(cli)} mcp remove --scope user claude-browser 2>$null; & ` : `${q(cli)} mcp remove --scope user claude-browser >/dev/null 2>&1; `;
-  t.sendText(`${rm}${q(cli)} mcp add --scope user claude-browser -- ${q(nodePath)} ${q(MCP_SHIM)}`);
-  vscode.window.showInformationMessage("Claude Browser: registered with Claude Code. Start a new Claude Code session to get the browser_* tools.");
+  // Remove an earlier registration first, under this name and under the old one.
+  const rm = [LEGACY_MCP, "sidepick"].map(n => (process.platform === "win32" ? `& ${q(cli)} mcp remove --scope user ${n} 2>$null; ` : `${q(cli)} mcp remove --scope user ${n} >/dev/null 2>&1; `)).join("") + (process.platform === "win32" ? "& " : "");
+  t.sendText(`${rm}${q(cli)} mcp add --scope user sidepick -- ${q(nodePath)} ${q(MCP_SHIM)}`);
+  vscode.window.showInformationMessage("Sidepick: registered with Claude Code. Start a new Claude Code session to get the browser_* tools.");
 }
 
 async function offerMcpRegistration(context) {
@@ -411,7 +414,9 @@ async function offerMcpRegistration(context) {
   const yes = "Register";
   const never = "Don't ask again";
   const a = await vscode.window.showInformationMessage(
-    "Claude Browser: register its browser tools with Claude Code (user scope, every project)? Claude can then see and drive the same tab you do.",
+    mcpRegistered(LEGACY_MCP)
+      ? "Sidepick is the new name of Claude Browser. Register its browser tools with Claude Code again under the new name? The old registration no longer works."
+      : "Sidepick: register its browser tools with Claude Code (user scope, every project)? Claude can then see and drive the same tab you do.",
     yes,
     never
   );
@@ -419,37 +424,61 @@ async function offerMcpRegistration(context) {
   else if (a === never) context.globalState.update("mcpOfferDismissed", true);
 }
 
-function activate(context) {
-  xlog("activate", require("./package.json").version, vscode.env.appName);
+// "Claude Browser" is this extension under its name before 0.35. The two must
+// not run side by side: they would fight over the engine's port.
+const OLD_EXTENSION = "mahan-sepehri.claude-browser";
+// Nothing may be written to the new folder before the old one is moved, so this goes to the console only.
+const xlogSafe = (...a) => console.warn("[sidepick]", ...a.map(x => (x instanceof Error ? x.message : x)));
+async function retireOldExtension() {
+  const go = "Remove and reload";
+  const a = await vscode.window.showWarningMessage("Sidepick is the new name of Claude Browser. The old “Claude Browser” extension is still running in this window: remove it and reload the window? Sidepick starts after that.", go);
+  if (a !== go) return;
+  try {
+    await vscode.commands.executeCommand("workbench.extensions.uninstallExtension", OLD_EXTENSION);
+  } catch (err) {
+    // Already uninstalled, but it keeps running in this window until the reload.
+    xlogSafe("old extension:", err);
+  }
+  await vscode.commands.executeCommand("workbench.action.reloadWindow");
+}
+
+async function activate(context) {
+  if (vscode.extensions.getExtension(OLD_EXTENSION)) {
+    retireOldExtension().catch(err => console.error("[sidepick]", err));
+    return;
+  }
+  // Before anything is written to the new folder: bring over the old one.
+  const moved = await migrateLegacyHome(cfg().get("port"));
+  xlog("activate", require("./package.json").version, vscode.env.appName, moved ? "(moved ~/.claude-browser to ~/.sidepick)" : "");
   writeMcpShim(context.extensionPath);
   setTimeout(() => offerMcpRegistration(context).catch(() => {}), 3000);
   trackClaudeTab();
   context.subscriptions.push(vscode.window.tabGroups.onDidChangeTabs(trackClaudeTab), vscode.window.tabGroups.onDidChangeTabGroups(trackClaudeTab));
 
   context.subscriptions.push(
-    vscode.commands.registerCommand("claudeBrowser.open", url => bridgeSend({ t: "show", url: typeof url === "string" ? url : undefined })),
+    vscode.commands.registerCommand("sidepick.open", url => bridgeSend({ t: "show", url: typeof url === "string" ? url : undefined })),
     vscode.workspace.onDidChangeConfiguration(e => {
-      if (e.affectsConfiguration("claudeBrowser") && syncConfig()) vscode.window.setStatusBarMessage("Claude Browser: setting saved, applies after “Restart Browser Engine”", 5000);
+      if (e.affectsConfiguration("sidepick") && syncConfig()) vscode.window.setStatusBarMessage("Sidepick: setting saved, applies after “Restart Browser Engine”", 5000);
     }),
-    vscode.commands.registerCommand("claudeBrowser.pick", () => bridgeSend({ t: "pick", on: true })),
-    vscode.commands.registerCommand("claudeBrowser.multi", () => bridgeSend({ t: "multiToggle" })),
-    vscode.commands.registerCommand("claudeBrowser.restartDaemon", async () => {
+    vscode.commands.registerCommand("sidepick.pick", () => bridgeSend({ t: "pick", on: true })),
+    vscode.commands.registerCommand("sidepick.multi", () => bridgeSend({ t: "multiToggle" })),
+    vscode.commands.registerCommand("sidepick.restartDaemon", async () => {
       try {
         await restartEngine();
-        vscode.window.setStatusBarMessage("Claude Browser engine restarted", 3000);
+        vscode.window.setStatusBarMessage("Sidepick engine restarted", 3000);
       } catch (err) {
-        vscode.window.showErrorMessage(`Claude Browser: ${err.message}`);
+        vscode.window.showErrorMessage(`Sidepick: ${err.message}`);
       }
     }),
-    vscode.commands.registerCommand("claudeBrowser.registerMcp", registerMcp),
-    // Versions before 0.34 showed the browser in an editor panel: close one a workspace still remembers.
+    vscode.commands.registerCommand("sidepick.registerMcp", registerMcp),
+    // Versions before 0.34 (as "Claude Browser") showed the browser in an editor panel: close one a workspace still remembers.
     vscode.window.registerWebviewPanelSerializer("claudeBrowser.panel", { deserializeWebviewPanel: async p => p.dispose() })
   );
 
   const item = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
   item.text = "$(globe) Browser";
-  item.tooltip = "Open Claude Browser (shared with Claude Code)";
-  item.command = "claudeBrowser.open";
+  item.tooltip = "Open Sidepick (shared with Claude Code)";
+  item.command = "sidepick.open";
   item.show();
   context.subscriptions.push(item);
 
@@ -457,7 +486,7 @@ function activate(context) {
   context.subscriptions.push(
     vscode.window.onDidChangeWindowState(st => {
       if (st.focused && bridge && bridge.ws.readyState === 1) bridge.ws.send(JSON.stringify({ t: "focus" }));
-      if (st.focused && pendingRefocus) replayFocus().catch(err => console.error("[claude-browser]", err));
+      if (st.focused && pendingRefocus) replayFocus().catch(err => console.error("[sidepick]", err));
     }),
     { dispose: disconnectBridge }
   );

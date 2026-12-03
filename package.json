@@ -1,8 +1,8 @@
 {
-  "name": "claude-browser",
-  "displayName": "Claude Browser",
-  "description": "A live Chrome window next to VS Code and Cursor, shared with Claude Code: you and Claude see and drive the same tab. Pick elements into the prompt, verify changes after hot reload, measure, fill forms, test every screen size.",
-  "version": "0.34.4",
+  "name": "sidepick",
+  "displayName": "Sidepick",
+  "description": "A shared browser for Claude Code: a live Chrome window next to VS Code and Cursor that you and Claude both see and drive. Pick elements into the prompt, verify changes after hot reload, measure, fill forms, test every screen size.",
+  "version": "0.35.0",
   "publisher": "mahan-sepehri",
   "license": "MIT",
   "engines": {
@@ -15,6 +15,7 @@
     "Other"
   ],
   "keywords": [
+    "sidepick",
     "claude",
     "claude code",
     "anthropic",
@@ -39,9 +40,9 @@
     "color": "#1b1b1d",
     "theme": "dark"
   },
-  "homepage": "https://github.com/mahan-sepehri/claude-browser#readme",
+  "homepage": "https://github.com/mahan-sepehri/sidepick#readme",
   "bugs": {
-    "url": "https://github.com/mahan-sepehri/claude-browser/issues"
+    "url": "https://github.com/mahan-sepehri/sidepick/issues"
   },
   "main": "./extension.js",
   "activationEvents": [
@@ -51,47 +52,47 @@
   "contributes": {
     "commands": [
       {
-        "command": "claudeBrowser.open",
-        "title": "Claude Browser: Open"
+        "command": "sidepick.open",
+        "title": "Sidepick: Open"
       },
       {
-        "command": "claudeBrowser.pick",
-        "title": "Claude Browser: Pick Element"
+        "command": "sidepick.pick",
+        "title": "Sidepick: Pick Element"
       },
       {
-        "command": "claudeBrowser.multi",
-        "title": "Claude Browser: Side by Side (mobile, tablet, desktop)"
+        "command": "sidepick.multi",
+        "title": "Sidepick: Side by Side (mobile, tablet, desktop)"
       },
       {
-        "command": "claudeBrowser.restartDaemon",
-        "title": "Claude Browser: Restart Browser Engine"
+        "command": "sidepick.restartDaemon",
+        "title": "Sidepick: Restart Browser Engine"
       },
       {
-        "command": "claudeBrowser.registerMcp",
-        "title": "Claude Browser: Register MCP Server with Claude Code"
+        "command": "sidepick.registerMcp",
+        "title": "Sidepick: Register MCP Server with Claude Code"
       }
     ],
     "keybindings": [
       {
-        "command": "claudeBrowser.open",
+        "command": "sidepick.open",
         "key": "ctrl+alt+b",
         "mac": "ctrl+cmd+b"
       }
     ],
     "configuration": {
-      "title": "Claude Browser",
+      "title": "Sidepick",
       "properties": {
-        "claudeBrowser.port": {
+        "sidepick.port": {
           "type": "number",
           "default": 47321,
           "description": "Local port of the shared browser engine (also used by the MCP server)."
         },
-        "claudeBrowser.homeUrl": {
+        "sidepick.homeUrl": {
           "type": "string",
           "default": "",
           "description": "URL opened when the browser starts with nothing to restore. Empty shows the start page, which lists the dev servers running on this machine and recent pages."
         },
-        "claudeBrowser.onPick": {
+        "sidepick.onPick": {
           "type": "string",
           "enum": [
             "mention",
@@ -101,12 +102,12 @@
           "default": "mention",
           "description": "What picking an element does: add a short pick card (what the element is, where it is on the page, its source line when known) to the Claude Code prompt as an @-mentioned file, copy the card, or both. Claude fetches more detail with browser_inspect only when the task needs it."
         },
-        "claudeBrowser.nodePath": {
+        "sidepick.nodePath": {
           "type": "string",
           "default": "",
           "description": "Node.js used to run the browser engine (auto-detected when empty)."
         },
-        "claudeBrowser.browser": {
+        "sidepick.browser": {
           "type": "string",
           "enum": [
             "auto",
@@ -114,15 +115,15 @@
           ],
           "default": "auto",
           "enumDescriptions": [
-            "Use Claude Browser's own Chromium (downloaded once, about 200 MB, into ~/.claude-browser/chromium). An installed browser is only used while that download runs.",
+            "Use Sidepick's own Chromium (downloaded once, about 200 MB, into ~/.sidepick/chromium). An installed browser is only used while that download runs.",
             "Use the Chrome, Edge or Brave installed on this machine and never download one."
           ],
           "description": "Which browser the engine runs."
         },
-        "claudeBrowser.chromePath": {
+        "sidepick.chromePath": {
           "type": "string",
           "default": "",
-          "description": "Path to a specific Chromium-based browser executable. Overrides claudeBrowser.browser."
+          "description": "Path to a specific Chromium-based browser executable. Overrides sidepick.browser."
         }
       }
     }
@@ -135,6 +136,6 @@
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/mahan-sepehri/claude-browser.git"
+    "url": "https://github.com/mahan-sepehri/sidepick.git"
   }
 }

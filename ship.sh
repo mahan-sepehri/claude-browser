@@ -4,7 +4,7 @@
 set -e
 cd "$(dirname "$0")"
 for f in extension.js mcp/server.js daemon/*.js; do node --check "$f"; done
-npx --yes @vscode/vsce package -o claude-browser.vsix
+npx --yes @vscode/vsce package -o sidepick.vsix
 CLI="${EDITOR_CLI:-}"
 if [ -z "$CLI" ]; then
   for c in cursor code /Applications/Cursor.app/Contents/Resources/app/bin/cursor "/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code"; do
@@ -12,8 +12,10 @@ if [ -z "$CLI" ]; then
   done
 fi
 if [ -n "$CLI" ]; then
-  "$CLI" --install-extension claude-browser.vsix --force
+  # The extension under its name before 0.35: the two must not run side by side.
+  "$CLI" --uninstall-extension mahan-sepehri.claude-browser >/dev/null 2>&1 || true
+  "$CLI" --install-extension sidepick.vsix --force
   echo "Installed. Run 'Developer: Reload Window' in the editor."
 else
-  echo "Built claude-browser.vsix. Install it with 'Extensions: Install from VSIX...'."
+  echo "Built sidepick.vsix. Install it with 'Extensions: Install from VSIX...'."
 fi

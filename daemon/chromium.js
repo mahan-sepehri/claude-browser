@@ -1,7 +1,7 @@
 // Which Chromium the engine runs.
 //
 // The engine brings its own browser: a "Chrome for Testing" build downloaded
-// once into ~/.claude-browser/chromium. A browser installed on the machine
+// once into ~/.sidepick/chromium. A browser installed on the machine
 // (Chrome, Edge, Brave, Chromium) is only a stand-in while that download runs,
 // or when the download is impossible.
 "use strict";
@@ -10,8 +10,8 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 
-const HOME = process.env.CLAUDE_BROWSER_HOME || path.join(os.homedir(), ".claude-browser");
-const CACHE_DIR = process.env.CLAUDE_BROWSER_CHROMIUM_DIR || path.join(os.homedir(), ".claude-browser", "chromium");
+const HOME = process.env.SIDEPICK_HOME || path.join(os.homedir(), ".sidepick");
+const CACHE_DIR = process.env.SIDEPICK_CHROMIUM_DIR || path.join(os.homedir(), ".sidepick", "chromium");
 // Tried in order; the mirror helps where Google's storage is slow or blocked.
 const DOWNLOAD_BASES = [undefined, "https://cdn.npmmirror.com/binaries/chrome-for-testing"];
 
@@ -117,14 +117,14 @@ function installManaged(onProgress) {
  * Returns { executablePath, version?, kind: "managed"|"system"|"custom", needsInstall }.
  */
 async function pickBrowser(mode) {
-  const custom = process.env.CLAUDE_BROWSER_CHROME || (mode && mode !== "auto" && mode !== "system" ? mode : "");
+  const custom = process.env.SIDEPICK_CHROME || (mode && mode !== "auto" && mode !== "system" ? mode : "");
   if (custom) {
     if (!fs.existsSync(custom)) throw new Error(`Browser not found at ${custom}`);
     return { executablePath: custom, kind: "custom", needsInstall: false };
   }
   const system = systemBrowsers()[0];
   if (mode === "system") {
-    if (!system) throw new Error("No Chrome, Edge, Brave or Chromium is installed (set claudeBrowser.browser to \"auto\" to download one).");
+    if (!system) throw new Error("No Chrome, Edge, Brave or Chromium is installed (set sidepick.browser to \"auto\" to download one).");
     return { executablePath: system, kind: "system", needsInstall: false };
   }
   const managed = await managedBrowser();

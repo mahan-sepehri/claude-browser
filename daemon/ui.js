@@ -1,4 +1,4 @@
-// Claude Browser toolbar for window mode (Chrome as a visible window).
+// Sidepick toolbar for window mode (Chrome as a visible window).
 // Injected into every document of every tab, but only the top frame shows it:
 // a small floating bar over the page, or the toolbar row of the side-by-side
 // view (a document marked with <meta name="cb-shell">). It lives in a closed
@@ -235,7 +235,7 @@
     btns.fill = button("fill", "Fill this form with test data (the form you used last, else the biggest one on the page)", b => toggleFill(b));
     btns.sweep = button("sweep", "Sweep device sizes: the page goes from the window's size through common laptop, tablet and phone sizes (width and height) down to the first iPhone SE, 320×568", () => send({ a: "sweep", cmd: state.sweep && state.sweep.on ? "stop" : "start" }));
     btns.devtools = button("devtools", `DevTools for this tab — one panel for every pane (${isMac ? "⌥⌘I" : "F12"})`, () => send({ a: "devtools" }));
-    btns.shot = button("shot", "Screenshot to the clipboard (also saved in ~/.claude-browser/screenshots)", async () => {
+    btns.shot = button("shot", "Screenshot to the clipboard (also saved in ~/.sidepick/screenshots)", async () => {
       const r = await send({ a: "screenshot" });
       if (r && r.error) toast(r.error);
       else if (r) toast(r.copied ? "Screenshot copied — paste it into the Claude prompt" : `Screenshot saved: ${r.path}`);
@@ -243,7 +243,7 @@
     btns.more = button("more", "More: reload, device size, appearance, clear site data, restart…", b => toggleMenu(b));
     bar.append(btns.pick, btns.annotate, btns.multi, ...(docked() ? [] : [btns.measure, btns.fill, btns.sweep]), btns.phone, el("span", "sep"), btns.errors, btns.devtools, btns.shot, btns.more);
     dot = el("button", "collapsed", ICONS.dot);
-    dot.title = "Show the Claude Browser toolbar";
+    dot.title = "Show the Sidepick toolbar";
     dot.onclick = e => {
       e.stopPropagation();
       setCollapsed(false);

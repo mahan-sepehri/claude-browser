@@ -1997,7 +1997,7 @@
       try {
         emulateTouch(PANE_TOUCH_UA);
       } catch (e) {
-        console.warn("[claude-browser] touch emulation", e);
+        console.warn("[sidepick] touch emulation", e);
       }
     }
     // Report where this pane is, so the others can follow.

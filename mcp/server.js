@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// MCP (stdio) front for the Claude Browser engine. Every tool call is forwarded
+// MCP (stdio) front for the Sidepick engine. Every tool call is forwarded
 // to the shared engine, starting it if needed, so Claude and the user always
 // look at the same browser window.
 "use strict";
@@ -12,16 +12,16 @@ const crypto = require("crypto");
 const { ensureEngine, callTool } = require("../daemon/launcher.js");
 const VERSION = require("../package.json").version;
 
-const PORT = Number(process.env.CLAUDE_BROWSER_PORT || 47321);
+const PORT = Number(process.env.SIDEPICK_PORT || 47321);
 // One MCP server runs per Claude session: this id lets the engine tell the
 // sessions apart and give each its own tab when several work at once.
 const SESSION = crypto.randomBytes(8).toString("hex");
 
 const server = new McpServer(
-  { name: "claude-browser", version: VERSION },
+  { name: "sidepick", version: VERSION },
   {
     instructions: [
-      "Claude Browser is a browser window shared with the user: a real Chrome window next to their editor that they watch and use themselves.",
+      "Sidepick is a browser window shared with the user: a real Chrome window next to their editor that they watch and use themselves.",
       "A '[Picked in the browser — pick N]' card (in the prompt or in an @-mentioned pick file) is the element the user means. It is short on purpose: act on it directly, and call browser_inspect({pick: N, aspect}) only for the details the task needs. 'Code:' is where that element is used: edit there for a change to this one place; a shared component's own file changes every usage.",
       "If the user refers to something they picked, marked or sent from the browser and there is no card in the prompt, call browser_picked.",
       "After editing code that changes the page, check it with one browser_verify call (pass pick: N when working from a pick).",
@@ -52,7 +52,7 @@ async function call(name, args) {
     }
     return { content: res.content || [{ type: "text", text: JSON.stringify(res) }], isError: !!res.isError };
   } catch (e) {
-    return { content: [{ type: "text", text: `Claude Browser error: ${e.message}` }], isError: true };
+    return { content: [{ type: "text", text: `Sidepick error: ${e.message}` }], isError: true };
   }
 }
 
@@ -421,6 +421,6 @@ process.stdin.on("close", endSession);
 for (const sig of ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(sig, endSession);
 
 server.connect(new StdioServerTransport()).catch(e => {
-  process.stderr.write(`claude-browser mcp failed: ${e.stack}\n`);
+  process.stderr.write(`sidepick mcp failed: ${e.stack}\n`);
   process.exit(1);
 });

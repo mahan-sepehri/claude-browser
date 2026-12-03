@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Claude Browser engine: one Chrome window shared by the user (who sees and
+// Sidepick engine: one Chrome window shared by the user (who sees and
 // drives it directly, with the engine's toolbar in every page) and by Claude
 // (HTTP tool API used by the MCP server). Started on demand by the editor
 // extension or the MCP server.
@@ -20,8 +20,8 @@ const puppeteer = require("puppeteer-core");
 const chromium = require("./chromium");
 
 const VERSION = require("../package.json").version;
-const PORT = Number(process.env.CLAUDE_BROWSER_PORT || 47321);
-const HOME = process.env.CLAUDE_BROWSER_HOME || path.join(os.homedir(), ".claude-browser");
+const PORT = Number(process.env.SIDEPICK_PORT || 47321);
+const HOME = process.env.SIDEPICK_HOME || path.join(os.homedir(), ".sidepick");
 const PROFILE = path.join(HOME, "profile");
 const TOKEN_FILE = path.join(HOME, "token");
 const PID_FILE = path.join(HOME, "engine.pid");
@@ -40,8 +40,8 @@ const CONFIG = (() => {
   }
 })();
 const START_URL = `http://127.0.0.1:${PORT}/start`;
-const HOME_URL = process.env.CLAUDE_BROWSER_HOME_URL || CONFIG.homeUrl || START_URL;
-const BROWSER_MODE = process.env.CLAUDE_BROWSER_ENGINE || CONFIG.browser || "auto";
+const HOME_URL = process.env.SIDEPICK_HOME_URL || CONFIG.homeUrl || START_URL;
+const BROWSER_MODE = process.env.SIDEPICK_ENGINE || CONFIG.browser || "auto";
 const IDLE_EXIT_MS = 45 * 60 * 1000;
 // Chrome runs as a normal visible window next to the editor. Claude's work
 // never pulls that window in front of the app the user is typing in: Chrome
@@ -53,7 +53,7 @@ const IDLE_EXIT_MS = 45 * 60 * 1000;
 const lsappinfo = args => new Promise(res => execFile("/usr/bin/lsappinfo", args, { timeout: 1500, encoding: "utf8" }, (err, out) => res(err ? "" : String(out).trim())));
 const asnOf = s => (/ASN:0x[0-9a-f]+-0x[0-9a-f]+/i.exec(s || "") || [""])[0];
 const DEFAULT_VIEWPORT = { width: 1280, height: 800, dpr: 1 };
-const DOWNLOAD_DIR = process.env.CLAUDE_BROWSER_DOWNLOADS || path.join(os.homedir(), "Downloads");
+const DOWNLOAD_DIR = process.env.SIDEPICK_DOWNLOADS || path.join(os.homedir(), "Downloads");
 const HISTORY_FILE = path.join(HOME, "history.json");
 const HISTORY_MAX = 3000;
 
@@ -522,7 +522,7 @@ const SWEEP_DWELL = 250; // ms held at each device at 1×
 // context of its session, and the tab that session works in (see Engine.cur).
 const toolCtx = new AsyncLocalStorage();
 // How long the shared tab stays a session's after its last tool call there.
-const SHARED_HOLD_MS = Number(process.env.CLAUDE_BROWSER_SHARED_HOLD_MS) || 10 * 60 * 1000;
+const SHARED_HOLD_MS = Number(process.env.SIDEPICK_SHARED_HOLD_MS) || 10 * 60 * 1000;
 // Tools that need no tab of their own: they neither claim the shared tab nor open one.
 const TABLESS_TOOLS = new Set(["status", "restart", "picked", "downloads", "tabs"]);
 const SWEEP_SPEEDS = [0.25, 0.5, 1, 2, 4];
@@ -710,7 +710,7 @@ class Engine {
         .installManaged(() => {})
         .then(b => {
           log("own browser installed", b.version);
-          this.toast("Claude Browser's own Chromium is installed. It takes over at the next browser restart (⋯ menu).");
+          this.toast("Sidepick's own Chromium is installed. It takes over at the next browser restart (⋯ menu).");
         })
         .catch(e => {
           this.installStarted = false;
@@ -894,7 +894,7 @@ class Engine {
           await sleep(800 * attempt);
         }
       }
-      this.setStatus("The browser could not be started. See ~/.claude-browser/engine.log", true);
+      this.setStatus("The browser could not be started. See ~/.sidepick/engine.log", true);
     })().finally(() => {
       this.recovering = null;
     });
@@ -1824,7 +1824,7 @@ class Engine {
       this.toast("No errors to send");
       return 0;
     }
-    const lines = ["[Errors from the page — Claude Browser. The user sent these to be fixed; the file:line below is where each was thrown.]", `Page: ${tab.failedUrl || tab.page.url()}`];
+    const lines = ["[Errors from the page — Sidepick. The user sent these to be fixed; the file:line below is where each was thrown.]", `Page: ${tab.failedUrl || tab.page.url()}`];
     let chain = [];
     for (const e of list.slice(-8)) {
       const mapped = await mapFrames(e.frames);
@@ -1858,7 +1858,7 @@ class Engine {
     const file = path.join(SHOTS_DIR, `annotated-${stamp}.png`);
     if (image) fs.writeFileSync(file, Buffer.from(image, "base64"));
     const lines = [
-      `[Annotated screenshot — Claude Browser. The user drew ${marks.length === 1 ? "a mark" : `${marks.length} numbered marks`} on the page to show what they mean; the image is attached${image ? ` (also saved at ${file})` : ""}.]`,
+      `[Annotated screenshot — Sidepick. The user drew ${marks.length === 1 ? "a mark" : `${marks.length} numbered marks`} on the page to show what they mean; the image is attached${image ? ` (also saved at ${file})` : ""}.]`,
       `Page: ${url}`,
       `Viewport: ${vp.width}×${vp.height}${label ? ` (${label}${" pane of the side-by-side view"})` : ""}`,
     ];
@@ -4369,7 +4369,7 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(status, { "content-type": "application/json" });
     res.end(JSON.stringify(body));
   };
-  if (url.pathname === "/health") return json(200, { ok: true, name: "claude-browser", version: VERSION, pid: process.pid });
+  if (url.pathname === "/health") return json(200, { ok: true, name: "sidepick", version: VERSION, pid: process.pid });
   if (req.method === "GET" && url.pathname === "/start") {
     res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
     return res.end(START_PAGE);
@@ -4474,5 +4474,5 @@ server.listen(PORT, "127.0.0.1", () => {
   try {
     fs.writeFileSync(PID_FILE, String(process.pid));
   } catch {}
-  log(`claude-browser engine ${VERSION} listening on 127.0.0.1:${PORT} (pid ${process.pid})`);
+  log(`sidepick engine ${VERSION} listening on 127.0.0.1:${PORT} (pid ${process.pid})`);
 });

@@ -1,13 +1,13 @@
 <div align="center">
 
-<img src="docs/images/icon.png" width="96" alt="Claude Browser icon">
+<img src="docs/images/icon.png" width="96" alt="Sidepick icon">
 
-# Claude Browser
+# Sidepick
 
-**A live browser next to VS Code and Cursor, shared with Claude Code.**
+**A shared browser for Claude Code, next to VS Code and Cursor.**
 You and Claude see and drive the same tab. Point at anything on the page, and Claude knows exactly which element and which line of code you mean.
 
-[![Works with Claude Code for VS Code](https://img.shields.io/badge/works%20with-Claude%20Code%20for%20VS%20Code-d97757?logo=anthropic&logoColor=white)](https://marketplace.visualstudio.com/items?itemName=anthropic.claude-code)
+[![Works with Claude Code for VS Code](https://img.shields.io/badge/works%20with-Claude%20Code%20for%20VS%20Code-d97757)](https://marketplace.visualstudio.com/items?itemName=anthropic.claude-code)
 [![VS Code](https://img.shields.io/badge/VS%20Code-1.90%2B-007ACC?logo=visualstudiocode&logoColor=white)](https://code.visualstudio.com/)
 [![Cursor](https://img.shields.io/badge/Cursor-supported-000000)](https://cursor.com/)
 [![MCP](https://img.shields.io/badge/MCP-23%20browser%20tools-6b5bf0)](#-what-claude-can-do-mcp-tools)
@@ -27,7 +27,7 @@ You and Claude see and drive the same tab. Point at anything on the page, and Cl
 
 Claude Code is great at writing frontend code, but it works blind: it can't see what your page looks like, and you end up describing things like *"the second card in the pricing section, the one with the purple border"*.
 
-**Claude Browser fixes that.** It opens a real Chrome window next to your editor and connects it to Claude Code over MCP:
+**Sidepick fixes that.** It opens a real Chrome window next to your editor and connects it to Claude Code over MCP:
 
 - 🎯 **Pick an element** and a short card lands in your Claude Code prompt: what it is, where it sits on the page, and the **component and source line** that renders it. About 100 tokens, no screenshot needed.
 - 👀 **Claude sees what you see.** It navigates, clicks, types, scrolls, reads the console and network, and screenshots the *same* tab you're looking at. No separate headless browser you can't watch.
@@ -47,39 +47,39 @@ Built for the official **[Claude Code for VS Code](https://marketplace.visualstu
 Paste this into Claude Code:
 
 ```text
-Install the Claude Browser extension for me:
-1. Download the latest claude-browser-*.vsix from https://github.com/mahan-sepehri/claude-browser/releases/latest
+Install the Sidepick extension for me:
+1. Download the latest sidepick-*.vsix from https://github.com/mahan-sepehri/sidepick/releases/latest
 2. Install it with `cursor --install-extension <file>` if I'm in Cursor, otherwise `code --install-extension <file>`.
 3. Register its MCP server with Claude Code at user scope:
-   claude mcp add --scope user claude-browser -- node ~/.claude-browser/mcp-server.js
+   claude mcp add --scope user sidepick -- node ~/.sidepick/mcp-server.js
    (that file is created when the extension first starts; if it's missing, ask me to reload the editor window first)
 4. Tell me to run "Developer: Reload Window" and start a new Claude Code session.
 ```
 
 ### Option B: by hand
 
-1. **Download** `claude-browser-<version>.vsix` from the [latest release](https://github.com/mahan-sepehri/claude-browser/releases/latest).
+1. **Download** `sidepick-<version>.vsix` from the [latest release](https://github.com/mahan-sepehri/sidepick/releases/latest).
 2. **Install it:** in the editor, open the Command Palette → **Extensions: Install from VSIX…** and pick the file. Or from a terminal:
 
    ```bash
-   code --install-extension claude-browser-*.vsix
+   code --install-extension sidepick-*.vsix
    ```
 
    ```bash
-   cursor --install-extension claude-browser-*.vsix
+   cursor --install-extension sidepick-*.vsix
    ```
 
-3. **Connect it to Claude Code:** after a reload, Claude Browser asks *"Register its browser tools with Claude Code?"* → click **Register**. (Or run **Claude Browser: Register MCP Server with Claude Code** from the Command Palette.)
+3. **Connect it to Claude Code:** after a reload, Sidepick asks *"Register its browser tools with Claude Code?"* → click **Register**. (Or run **Sidepick: Register MCP Server with Claude Code** from the Command Palette.)
 4. **Open it:** <kbd>Ctrl</kbd>+<kbd>⌘</kbd>+<kbd>B</kbd> on macOS, <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>B</kbd> on Windows/Linux, or click **🌐 Browser** in the status bar.
 5. **Start a new Claude Code session** so it picks up the `browser_*` tools. Try: *"open localhost:3000 and tell me what's broken"*.
 
-> On first start the engine downloads its own Chromium ("Chrome for Testing", about 200 MB, once) into `~/.claude-browser/chromium`. Until then it uses an installed Chrome, Edge or Brave if there is one.
+> On first start the engine downloads its own Chromium ("Chrome for Testing", about 200 MB, once) into `~/.sidepick/chromium`. Until then it uses an installed Chrome, Edge or Brave if there is one.
 
 ### Option C: from source
 
 ```bash
-git clone https://github.com/mahan-sepehri/claude-browser.git
-cd claude-browser && npm install && ./ship.sh
+git clone https://github.com/mahan-sepehri/sidepick.git
+cd sidepick && npm install && ./ship.sh
 ```
 
 `ship.sh` packages the `.vsix` and installs it into Cursor or VS Code, whichever CLI it finds.
@@ -90,7 +90,7 @@ cd claude-browser && npm install && ./ship.sh
 
 ### 🎯 Pick an element → Claude knows the code
 
-Click the crosshair in the page's toolbar (or <kbd>⌥</kbd><kbd>⇧</kbd><kbd>P</kbd>, or **Claude Browser: Pick Element** in the editor) and click anything. A **pick card** is @-mentioned in your Claude Code prompt:
+Click the crosshair in the page's toolbar (or <kbd>⌥</kbd><kbd>⇧</kbd><kbd>P</kbd>, or **Sidepick: Pick Element** in the editor) and click anything. A **pick card** is @-mentioned in your Claude Code prompt:
 
 ```text
 [Picked in the browser — pick 3] option “Team $12/seat”, 117×64, selected
@@ -188,23 +188,23 @@ Once registered, every Claude Code session gets these tools, all acting on the t
 ```
 
 - A small **engine** owns one Chromium, shown as a normal window you tile next to the editor. The editor extension and Claude Code's MCP server both talk to it, so there's exactly one tab you both drive, and picks land in the prompt of the editor window you used last.
-- It starts on demand (from the editor or from Claude's first tool call) and exits after 45 idle minutes. It listens on `127.0.0.1` only and every connection needs the token in `~/.claude-browser/token`.
-- The browser has its own profile in `~/.claude-browser/profile`: your logins persist, and your everyday Chrome is never touched.
+- It starts on demand (from the editor or from Claude's first tool call) and exits after 45 idle minutes. It listens on `127.0.0.1` only and every connection needs the token in `~/.sidepick/token`.
+- The browser has its own profile in `~/.sidepick/profile`: your logins persist, and your everyday Chrome is never touched.
 
 ### Settings
 
 | Setting | Default | |
 |---|---|---|
-| `claudeBrowser.homeUrl` | *(start page)* | URL to open when nothing is restored |
-| `claudeBrowser.onPick` | `mention` | Put the pick card in the prompt, copy it, or both |
-| `claudeBrowser.browser` | `auto` | `auto` downloads its own Chromium; `system` uses installed Chrome/Edge/Brave |
-| `claudeBrowser.chromePath` | | A specific Chromium-based executable |
-| `claudeBrowser.port` | `47321` | Local engine port |
-| `claudeBrowser.nodePath` | *(auto)* | Node.js used for the engine |
+| `sidepick.homeUrl` | *(start page)* | URL to open when nothing is restored |
+| `sidepick.onPick` | `mention` | Put the pick card in the prompt, copy it, or both |
+| `sidepick.browser` | `auto` | `auto` downloads its own Chromium; `system` uses installed Chrome/Edge/Brave |
+| `sidepick.chromePath` | | A specific Chromium-based executable |
+| `sidepick.port` | `47321` | Local engine port |
+| `sidepick.nodePath` | *(auto)* | Node.js used for the engine |
 
 ### Commands
 
-**Claude Browser: Open** · **Pick Element** · **Side by Side** · **Restart Browser Engine** · **Register MCP Server with Claude Code**
+**Sidepick: Open** · **Pick Element** · **Side by Side** · **Restart Browser Engine** · **Register MCP Server with Claude Code**
 
 ---
 
@@ -213,13 +213,13 @@ Once registered, every Claude Code session gets these tools, all acting on the t
 <details>
 <summary><b>Does this work with the Claude Code CLI in a terminal?</b></summary>
 
-Yes. The MCP tools work in any Claude Code session that has the server registered (it's user scope, so every project). Picks are delivered into the prompt of the Claude Code **VS Code extension**; from the CLI, ask Claude to call `browser_picked`, or set `claudeBrowser.onPick` to `clipboard` and paste.
+Yes. The MCP tools work in any Claude Code session that has the server registered (it's user scope, so every project). Picks are delivered into the prompt of the Claude Code **VS Code extension**; from the CLI, ask Claude to call `browser_picked`, or set `sidepick.onPick` to `clipboard` and paste.
 </details>
 
 <details>
 <summary><b>How is this different from Playwright MCP or Cursor's browser?</b></summary>
 
-Playwright-style MCP servers drive a browser you usually don't watch, and you can't point at things. Claude Browser is one tab that you and Claude share: you see every action live, you can take over at any moment, and picking an element hands Claude the component and source line directly. It also has front-end tools (verify after hot reload, React inspector, network bodies, side-by-side devices) tuned for the edit → check loop.
+Playwright-style MCP servers drive a browser you usually don't watch, and you can't point at things. Sidepick is one tab that you and Claude share: you see every action live, you can take over at any moment, and picking an element hands Claude the component and source line directly. It also has front-end tools (verify after hot reload, React inspector, network bodies, side-by-side devices) tuned for the edit → check loop.
 </details>
 
 <details>
@@ -237,7 +237,13 @@ No. Everything runs locally: the engine binds to `127.0.0.1` with a token, and p
 <details>
 <summary><b>Claude doesn't see the browser tools.</b></summary>
 
-Start a *new* Claude Code session after registering. Check with `claude mcp list` that `claude-browser` is listed; if not, run **Claude Browser: Register MCP Server with Claude Code**. Engine logs are in `~/.claude-browser/engine.log`.
+Start a *new* Claude Code session after registering. Check with `claude mcp list` that `sidepick` is listed; if not, run **Sidepick: Register MCP Server with Claude Code**. Engine logs are in `~/.sidepick/engine.log`.
+</details>
+
+<details>
+<summary><b>I had "Claude Browser" installed. What changes?</b></summary>
+
+Sidepick is the same extension under a new name (since 0.35). Uninstall **Claude Browser**, install Sidepick and reload the window; if the old one is still there, Sidepick offers to remove it. On its first start it moves `~/.claude-browser` to `~/.sidepick`, so your logins, history and the downloaded Chromium stay. Then click **Register** when it asks: the MCP server is now called `sidepick` (the tools are still `browser_*`). Settings are now `sidepick.*` instead of `claudeBrowser.*`; set them again if you had changed any.
 </details>
 
 <details>
