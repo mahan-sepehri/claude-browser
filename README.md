@@ -17,7 +17,7 @@ You and Claude see and drive the same tab. Point at anything on the page, and Cl
 
 <br>
 
-<img src="docs/images/hero.jpg" alt="Claude Code chat on the left, the shared Claude Browser panel on the right with an element picked" width="100%">
+<img src="docs/images/hero.jpg" alt="Claude Code chat in the editor on the left, the shared Chrome window on the right with its toolbar and an element picked" width="100%">
 
 </div>
 
