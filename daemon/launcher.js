@@ -126,9 +126,23 @@ async function ensureEngine({ port, nodePath, env } = {}) {
   throw new Error(`Claude Browser engine did not start on port ${port}. See ${LOG_FILE}`);
 }
 
-function callTool(port, token, name, args) {
+// How long the engine may take to answer a tool call. Nothing comes back until
+// the tool is done, so the socket's idle timeout is the whole call's time.
+const CALL_TIMEOUT = Number(process.env.CLAUDE_BROWSER_CALL_TIMEOUT) || 120000;
+// The longest browser_wait with a condition (the engine holds waits to it).
+const WAIT_MAX = 600000;
+// A wait may be asked to last longer than other calls: it gets its own time plus a margin.
+function callTimeout(name, args) {
+  if (name !== "wait" || !args) return CALL_TIMEOUT;
+  return Math.max(CALL_TIMEOUT, Math.min(Number(args.timeout) || 0, WAIT_MAX) + 30000);
+}
+
+// `session` names the Claude session the call comes from, so the engine can
+// keep several sessions in tabs of their own.
+function callTool(port, token, name, args, session) {
+  const timeout = callTimeout(name, args);
   return new Promise((resolve, reject) => {
-    const body = JSON.stringify({ name, args });
+    const body = JSON.stringify({ name, args, session: session || undefined });
     const req = http.request(
       {
         host: "127.0.0.1",
@@ -136,7 +150,7 @@ function callTool(port, token, name, args) {
         path: "/api/tool",
         method: "POST",
         headers: { "content-type": "application/json", "content-length": Buffer.byteLength(body), "x-cb-token": token },
-        timeout: 120000,
+        timeout,
       },
       res => {
         let data = "";
@@ -151,7 +165,12 @@ function callTool(port, token, name, args) {
       }
     );
     req.on("error", reject);
-    req.on("timeout", () => req.destroy(new Error("engine request timed out")));
+    req.on("timeout", () => {
+      // The call reached the engine and may still be running there: the caller must not send it again.
+      const e = new Error(`The browser did not finish this call within ${Math.round(timeout / 1000)} seconds. It may still be running there; it was not sent again. Check the page before repeating it.`);
+      e.timedOut = true;
+      req.destroy(e);
+    });
     req.end(body);
   });
 }
@@ -188,4 +207,4 @@ function writeConfig(cfg) {
   }
 }
 
-module.exports = { ensureEngine, stopEngine, callTool, shutdownEngine, health, writeConfig, HOME, LOG_FILE, PID_FILE, CONFIG_FILE, VERSION };
+module.exports = { ensureEngine, stopEngine, callTool, callTimeout, WAIT_MAX, shutdownEngine, health, writeConfig, HOME, LOG_FILE, PID_FILE, CONFIG_FILE, VERSION };

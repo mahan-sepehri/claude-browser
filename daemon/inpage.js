@@ -1,21 +1,16 @@
-// Injected into every document of the shared tab (evaluateOnNewDocument).
-// Talks to the daemon through the exposed binding `__cbEmit(json)`.
+// Injected into every document of every tab (evaluateOnNewDocument).
+// Talks to the engine through the exposed binding `__cbEmit(json)`.
 // Must be self-contained: no imports, runs in the page.
 (() => {
   if (window.__cb) return;
-  // Set by the engine when Chrome runs as a visible window (no viewer panel):
-  // native popups, prompts and the real mouse work, so the headless stand-ins
-  // below step aside.
-  const WINDOW_MODE = !!window.__cbWindowMode;
-
-  // A pane of the side-by-side view (window mode): an iframe of the engine's
+  // A pane of the side-by-side view: an iframe of the engine's
   // side-by-side page, which keeps the panes in step.
   let PANE = null;
   let PANE_MOBILE = false;
   let PANE_TOUCH_UA = "";
   try {
     const fe = window.frameElement;
-    if (WINDOW_MODE && fe && fe.dataset && fe.dataset.cbPane) {
+    if (fe && fe.dataset && fe.dataset.cbPane) {
       PANE = fe.dataset.cbPane;
       PANE_MOBILE = fe.hasAttribute("data-cb-mobile");
       if (fe.dataset.cbTouch === "1") PANE_TOUCH_UA = fe.dataset.cbUa || "";
@@ -907,92 +902,6 @@
     }
   }
 
-  // ---------- cursor tracking ----------
-  let lastCursor = "";
-  let cursorPending = false;
-  let cursorTarget = null;
-  document.addEventListener(
-    "mousemove",
-    e => {
-      cursorTarget = e.target;
-      if (cursorPending) return;
-      cursorPending = true;
-      requestAnimationFrame(() => {
-        cursorPending = false;
-        const t = cursorTarget;
-        if (!(t instanceof Element)) return;
-        let c = getComputedStyle(t).cursor;
-        if (c === "auto") {
-          c = t.isContentEditable || t.matches("input:not([type=checkbox]):not([type=radio]):not([type=button]):not([type=submit]), textarea") ? "text" : "default";
-        }
-        if (picking) c = "crosshair";
-        if (c !== lastCursor) {
-          lastCursor = c;
-          if (!WINDOW_MODE) emit({ t: "cursor", v: c });
-        }
-      });
-    },
-    true
-  );
-
-  // ---------- native popups (<select>, date/time/color) ----------
-  // Headless Chrome never paints these popups, so the viewer draws its own.
-  const PICKER_TYPES = new Set(["date", "time", "datetime-local", "month", "week", "color"]);
-
-  function popupTarget(el) {
-    if (!(el instanceof Element)) return null;
-    const sel = el.closest("select");
-    if (sel && !sel.multiple && !(sel.size > 1) && !sel.disabled) return sel;
-    if (el instanceof HTMLInputElement && PICKER_TYPES.has(el.type) && !el.disabled && !el.readOnly) return el;
-    return null;
-  }
-
-  function describePopup(el) {
-    const r = el.getBoundingClientRect();
-    const base = { t: "popup", ref: refFor(el), rect: { x: r.left, y: r.top, width: r.width, height: r.height } };
-    if (el instanceof HTMLSelectElement) {
-      const options = [];
-      for (const child of el.children) {
-        if (child instanceof HTMLOptGroupElement) {
-          options.push({ group: child.label });
-          for (const o of child.children) options.push({ label: o.text, value: o.value, disabled: o.disabled || child.disabled, index: o.index });
-        } else if (child instanceof HTMLOptionElement) {
-          options.push({ label: child.text, value: child.value, disabled: child.disabled, index: child.index });
-        }
-      }
-      const cs = getComputedStyle(el);
-      return { ...base, kind: "select", options, selectedIndex: el.selectedIndex, dir: cs.direction, font: cs.fontFamily };
-    }
-    return { ...base, kind: "input", inputType: el.type, value: el.value, min: el.min, max: el.max, step: el.step };
-  }
-
-  window.addEventListener(
-    "mousedown",
-    e => {
-      if (WINDOW_MODE || picking || e.button !== 0) return;
-      const el = popupTarget(e.target);
-      if (!el) return;
-      e.preventDefault();
-      el.focus();
-      emit(describePopup(el));
-    },
-    true
-  );
-  window.addEventListener(
-    "keydown",
-    e => {
-      // Keys that would open the native popup on a focused control.
-      if (WINDOW_MODE) return;
-      const el = popupTarget(document.activeElement);
-      if (!el || picking) return;
-      const opens = el instanceof HTMLSelectElement ? (e.altKey && /Arrow(Down|Up)/.test(e.key)) || e.key === " " || (/^Arrow(Down|Up)$/.test(e.key) && navigator.platform.startsWith("Mac")) : e.key === " " || e.key === "Enter";
-      if (!opens) return;
-      e.preventDefault();
-      emit(describePopup(el));
-    },
-    true
-  );
-
   // Sets a form control's value the way user input would, so frameworks
   // (React tracks the native value setter) see the change.
   function setValue(ref, value) {
@@ -1006,7 +915,7 @@
     return true;
   }
 
-  // Keep the viewer's tab titles fresh for SPAs that set document.title.
+  // Tell the engine when an SPA changes document.title.
   let lastTitle = document.title;
   setInterval(() => {
     if (document.title !== lastTitle) {
@@ -1016,9 +925,8 @@
   }, 1000);
 
   // ---------- pick mode ----------
-  // The engine drives picking: it forwards pointer moves (so hover states and
-  // this highlight keep working) and calls pickAt() for the click instead of
-  // letting the page see it. That way disabled controls, links and elements
+  // While picking, the click is taken before the page sees it and picks the
+  // element under the pointer. That way disabled controls, links and elements
   // behind click handlers are all picked the same way.
   let picking = false;
   let overlay = null;
@@ -1224,9 +1132,9 @@
       if (e.type === "click" || e.type === "dblclick") eatGestureUntil = e.type === "click" ? Date.now() + 300 : 0;
       return;
     }
-    // In a visible window the real click picks (headless gets pickAt from the engine).
-    // (pointerdown: cancelling it suppresses the mousedown that would follow).
-    if (WINDOW_MODE && e.type === "pointerdown" && e.button === 0) {
+    // The real click picks (pointerdown: cancelling it suppresses the mousedown
+    // that would follow).
+    if (e.type === "pointerdown" && e.button === 0) {
       eatGestureUntil = Date.now() + 1500;
       pickAt(e.clientX, e.clientY, e.shiftKey);
     }
@@ -1293,48 +1201,51 @@
       pickCursorEl = null;
     }
   }
-  if (WINDOW_MODE) {
-    // ⌥⇧P starts picking (the engine sends the result to the Cursor window used last).
-    window.addEventListener(
-      "keydown",
-      e => {
-        if (e.code === "KeyP" && e.altKey && e.shiftKey && !e.metaKey && !e.ctrlKey) {
-          e.preventDefault();
-          e.stopImmediatePropagation();
-          emit({ t: "wantPick", on: !picking });
-        }
-        // ⌥⇧M: side-by-side view on/off.
-        if (e.code === "KeyM" && e.altKey && e.shiftKey && !e.metaKey && !e.ctrlKey) {
-          e.preventDefault();
-          e.stopImmediatePropagation();
-          emit({ t: "wantMulti" });
-        }
-        // ⌥⇧S in a pane: mark-up (the toolbar of the top page handles it there).
-        if (PANE && e.code === "KeyS" && e.altKey && e.shiftKey && !e.metaKey && !e.ctrlKey) {
-          e.preventDefault();
-          e.stopImmediatePropagation();
-          emit({ t: "wantAnnotate" });
-        }
-      },
-      true
-    );
-    // Real input in this window: in the side-by-side view it leads scrolling
-    // and navigation (programmatic scrolls in the followers send nothing).
-    let touchedAt = 0;
-    const touched = () => {
-      if (!syncOn || Date.now() - touchedAt < 250) return;
-      touchedAt = Date.now();
-      if (PANE) toShell({ t: "touched" });
-      else emit({ t: "touched" });
-    };
-    for (const type of ["pointerdown", "wheel", "keydown", "touchstart"]) window.addEventListener(type, touched, { capture: true, passive: true });
-    // Follow the tab the user is looking at: Claude acts on that one.
-    if (window === window.top) {
-      const shown = () => document.visibilityState === "visible" && emit({ t: "shown" });
-      document.addEventListener("visibilitychange", shown);
-      window.addEventListener("focus", shown);
-      shown();
-    }
+  // ⌥⇧P starts picking (the engine sends the result to the editor window used last).
+  window.addEventListener(
+    "keydown",
+    e => {
+      if (e.code === "KeyP" && e.altKey && e.shiftKey && !e.metaKey && !e.ctrlKey) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        emit({ t: "wantPick", on: !picking });
+      }
+      // ⌥⇧M: side-by-side view on/off.
+      if (e.code === "KeyM" && e.altKey && e.shiftKey && !e.metaKey && !e.ctrlKey) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        emit({ t: "wantMulti" });
+      }
+      // ⌥⇧S in a pane: mark-up (the toolbar of the top page handles it there).
+      if (PANE && e.code === "KeyS" && e.altKey && e.shiftKey && !e.metaKey && !e.ctrlKey) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        emit({ t: "wantAnnotate" });
+      }
+    },
+    true
+  );
+  // Real input in a pane of the side-by-side view: that pane leads scrolling
+  // and navigation (programmatic scrolls in the followers send nothing).
+  let touchedAt = 0;
+  const touched = () => {
+    if (!PANE || Date.now() - touchedAt < 250) return;
+    touchedAt = Date.now();
+    toShell({ t: "touched" });
+  };
+  for (const type of ["pointerdown", "wheel", "keydown", "touchstart"]) window.addEventListener(type, touched, { capture: true, passive: true });
+  // Follow the tab the user is looking at: Claude acts on that one.
+  if (window === window.top) {
+    const shown = () => (document.visibilityState === "visible" ? emit({ t: "shown" }) : emit({ t: "hidden" }));
+    document.addEventListener("visibilitychange", shown);
+    window.addEventListener("focus", shown);
+    shown();
+    // The page's size changed: Chrome may have dropped the device size the
+    // engine gave this tab (see the engine's onResized).
+    let sized = 0;
+    window.addEventListener("resize", () => {
+      if (!sized) sized = setTimeout(() => ((sized = 0), emit({ t: "resized" })), 40);
+    });
   }
 
   function setPick(on) {
@@ -1347,65 +1258,9 @@
       lastPt = leaf = current = null;
       level = 0;
     }
-    lastCursor = "";
-    if (WINDOW_MODE) windowPickCursor(picking);
-    else emit({ t: "cursor", v: picking ? "crosshair" : "default" });
+    windowPickCursor(picking);
     emit({ t: "pickState", on: picking });
     return picking;
-  }
-
-  // ---------- right-click ----------
-  // Headless Chrome shows no context menu, so the viewer draws one. A page
-  // that handles the event itself (its own menu) keeps it, unless Shift is held.
-  window.addEventListener(
-    "contextmenu",
-    e => {
-      // A visible window has Chrome's own menu.
-      if (picking || WINDOW_MODE) return;
-      const x = e.clientX;
-      const y = e.clientY;
-      const shift = e.shiftKey;
-      // Let the page's own handlers run first, then see whether they took it.
-      setTimeout(() => {
-        if (e.defaultPrevented && !shift) return;
-        const el = hitTest(x, y) || e.target;
-        if (!el || el.nodeType !== 1) return;
-        const a = el.closest && el.closest("a[href]");
-        const img = el.tagName === "IMG" ? el : null;
-        const field = el.closest && el.closest("input, textarea, [contenteditable=''], [contenteditable='true']");
-        emit({
-          t: "context",
-          x,
-          y,
-          link: a ? a.href : "",
-          image: img ? img.currentSrc || img.src : "",
-          selection: selectionText().slice(0, 4000),
-          editable: !!field,
-          tag: el.tagName.toLowerCase(),
-        });
-      }, 0);
-    },
-    true
-  );
-
-  // Picks the element at a point without entering pick mode.
-  function pickPoint(x, y) {
-    const el = hitTest(x, y);
-    if (!el) return false;
-    emit({ t: "pick", ...buildReport(el), at: Date.now(), keep: true });
-    return true;
-  }
-
-  // An image as base64, for URLs only this page can read (blob:, cookies).
-  async function fetchAsBase64(url) {
-    const res = await fetch(url, { credentials: "include" });
-    const blob = await res.blob();
-    return await new Promise((ok, fail) => {
-      const fr = new FileReader();
-      fr.onload = () => ok({ data: String(fr.result).split(",")[1] || "", type: blob.type });
-      fr.onerror = () => fail(fr.error);
-      fr.readAsDataURL(blob);
-    });
   }
 
   // ---------- marks drawn on a screenshot ----------
@@ -1463,13 +1318,12 @@
   // ---------- scroll sync (side-by-side view) ----------
   // Reports which scroller moved and how far, as fractions, so the same
   // content can be brought into view at another viewport size.
-  let syncOn = false;
   let scrolled = null;
   let scrollQueued = false;
   window.addEventListener(
     "scroll",
     e => {
-      if (!syncOn) return;
+      if (!PANE) return;
       scrolled = e.target;
       if (scrollQueued) return;
       scrollQueued = true;
@@ -1482,8 +1336,7 @@
         const mx = el.scrollWidth - el.clientWidth;
         const my = el.scrollHeight - el.clientHeight;
         const msg = { t: "scroll", sel: isDoc ? "" : cssPath(el), fx: mx > 0 ? el.scrollLeft / mx : 0, fy: my > 0 ? el.scrollTop / my : 0 };
-        if (PANE) toShell(msg);
-        else emit(msg);
+        toShell(msg);
       });
     },
     true
@@ -1670,91 +1523,6 @@
       label: clip(labelFor(el) || el.innerText || el.value || "", 60),
       covered: covered ? `${hit.tagName.toLowerCase()}${hit.className && typeof hit.className === "string" ? "." + hit.className.split(" ")[0] : ""}` : null,
     };
-  }
-
-  function selectionText() {
-    const a = document.activeElement;
-    if (a && (a instanceof HTMLInputElement || a instanceof HTMLTextAreaElement) && a.selectionStart !== a.selectionEnd) {
-      return a.value.slice(a.selectionStart, a.selectionEnd);
-    }
-    return String(getSelection() || "");
-  }
-
-  // ---------- camera / microphone ----------
-  // Headless Chrome has no permission prompt UI: ask the engine (which may ask
-  // the user in the panel), and report live tracks for the panel's indicator.
-  const liveTracks = new Set();
-  function reportMedia() {
-    let camera = 0;
-    let mic = 0;
-    for (const t of liveTracks) {
-      if (t.readyState !== "live") liveTracks.delete(t);
-      else if (t.kind === "video") camera++;
-      else if (t.kind === "audio") mic++;
-    }
-    emit({ t: "media", camera: camera > 0, mic: mic > 0 });
-  }
-  function trackStream(stream) {
-    for (const t of stream.getTracks()) {
-      liveTracks.add(t);
-      const stop = t.stop.bind(t);
-      t.stop = () => {
-        stop();
-        reportMedia();
-      };
-      t.addEventListener("ended", reportMedia);
-    }
-    reportMedia();
-  }
-  // Chrome runs with --auto-accept-camera-and-microphone-capture (headless
-  // can't capture otherwise), so this gate is what enforces the user's choice.
-  // It patches the prototype and runs in every frame; a page deliberately
-  // working around it could still slip past — this is a dev browser.
-  const permWaits = new Map();
-  const frameToken = Math.random().toString(36).slice(2);
-  let permSeq = 0;
-  async function askPermission(constraints) {
-    const kinds = [];
-    if (constraints && constraints.video) kinds.push("camera");
-    if (constraints && constraints.audio) kinds.push("microphone");
-    if (!kinds.length || WINDOW_MODE) return; // a visible Chrome asks by itself
-    const id = `${frameToken}-${++permSeq}`;
-    const ok = await new Promise(res => {
-      permWaits.set(id, res);
-      emit({ t: "permission", id, kinds, origin: location.origin });
-    });
-    if (!ok) throw new DOMException("Permission denied", "NotAllowedError");
-  }
-  if (window.MediaDevices && MediaDevices.prototype.getUserMedia) {
-    const origGUM = MediaDevices.prototype.getUserMedia;
-    Object.defineProperty(MediaDevices.prototype, "getUserMedia", {
-      configurable: false,
-      writable: false,
-      value: async function getUserMedia(constraints) {
-        await askPermission(constraints);
-        const stream = await origGUM.call(this, constraints);
-        trackStream(stream);
-        return stream;
-      },
-    });
-    for (const legacy of ["getUserMedia", "webkitGetUserMedia"]) {
-      if (typeof navigator[legacy] !== "function") continue;
-      Object.defineProperty(Navigator.prototype, legacy, {
-        configurable: false,
-        value(constraints, onOk, onErr) {
-          navigator.mediaDevices.getUserMedia(constraints).then(onOk, onErr);
-        },
-      });
-    }
-    window.addEventListener("pagehide", () => {
-      liveTracks.clear();
-      reportMedia();
-    });
-  }
-  function permissionReply(id, ok) {
-    const res = permWaits.get(id);
-    permWaits.delete(id);
-    if (res) res(!!ok);
   }
 
   // ---------- touch emulation (phone/tablet panes of the side-by-side view) ----------
@@ -2219,13 +1987,12 @@
     };
   }
 
-  window.__cb = { pickPoint, fetchAsBase64, hitTest, react, describeMarks, setSync: v => (syncOn = !!v), syncScroll, permissionReply, setResolvedSrc, setPick, pickAt, snapshot, locate, resolve, refFor, setValue, buildReport, selectionText, findEl, inspect, stateSnapshot, stateDiff, finishTransitions, reactHandlers, roleOf, nameOf, verifySnap, domQuiet, devOverlay, isPicking: () => picking };
+  window.__cb = { react, describeMarks, syncScroll, setResolvedSrc, setPick, snapshot, locate, resolve, refFor, setValue, buildReport, findEl, inspect, stateSnapshot, stateDiff, finishTransitions, reactHandlers, roleOf, nameOf, verifySnap, domQuiet, devOverlay, isPicking: () => picking };
   let isTop = false;
   try {
     isTop = window.top === window;
   } catch {}
   if (PANE) {
-    syncOn = true;
     if (PANE_TOUCH_UA) {
       try {
         emulateTouch(PANE_TOUCH_UA);

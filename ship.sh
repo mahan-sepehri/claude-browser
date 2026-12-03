@@ -3,7 +3,7 @@
 # Usage: ./ship.sh            (or EDITOR_CLI=code ./ship.sh)
 set -e
 cd "$(dirname "$0")"
-for f in extension.js mcp/server.js daemon/*.js media/panel.js; do node --check "$f"; done
+for f in extension.js mcp/server.js daemon/*.js; do node --check "$f"; done
 npx --yes @vscode/vsce package -o claude-browser.vsix
 CLI="${EDITOR_CLI:-}"
 if [ -z "$CLI" ]; then

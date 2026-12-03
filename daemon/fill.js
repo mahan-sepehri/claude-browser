@@ -7,7 +7,7 @@
 // Values are set the way React and other frameworks notice (native setter,
 // then input/change events). Exposes window.__cbFill(mode, scopeEl).
 (() => {
-  if (!window.__cbWindowMode || window.__cbFill) return;
+  if (window.__cbFill) return;
   try {
     if (window.top !== window) return;
   } catch {

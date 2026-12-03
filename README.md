@@ -4,7 +4,7 @@
 
 # Claude Browser
 
-**A live browser inside VS Code and Cursor, shared with Claude Code.**
+**A live browser next to VS Code and Cursor, shared with Claude Code.**
 You and Claude see and drive the same tab. Point at anything on the page, and Claude knows exactly which element and which line of code you mean.
 
 [![Works with Claude Code for VS Code](https://img.shields.io/badge/works%20with-Claude%20Code%20for%20VS%20Code-d97757?logo=anthropic&logoColor=white)](https://marketplace.visualstudio.com/items?itemName=anthropic.claude-code)
@@ -27,7 +27,7 @@ You and Claude see and drive the same tab. Point at anything on the page, and Cl
 
 Claude Code is great at writing frontend code, but it works blind: it can't see what your page looks like, and you end up describing things like *"the second card in the pricing section, the one with the purple border"*.
 
-**Claude Browser fixes that.** It puts a real Chromium tab inside your editor and connects it to Claude Code over MCP:
+**Claude Browser fixes that.** It opens a real Chrome window next to your editor and connects it to Claude Code over MCP:
 
 - 🎯 **Pick an element** and a short card lands in your Claude Code prompt: what it is, where it sits on the page, and the **component and source line** that renders it. About 100 tokens, no screenshot needed.
 - 👀 **Claude sees what you see.** It navigates, clicks, types, scrolls, reads the console and network, and screenshots the *same* tab you're looking at. No separate headless browser you can't watch.
@@ -62,11 +62,11 @@ Install the Claude Browser extension for me:
 2. **Install it:** in the editor, open the Command Palette → **Extensions: Install from VSIX…** and pick the file. Or from a terminal:
 
    ```bash
-   code --install-extension claude-browser-0.31.0.vsix
+   code --install-extension claude-browser-*.vsix
    ```
 
    ```bash
-   cursor --install-extension claude-browser-0.31.0.vsix
+   cursor --install-extension claude-browser-*.vsix
    ```
 
 3. **Connect it to Claude Code:** after a reload, Claude Browser asks *"Register its browser tools with Claude Code?"* → click **Register**. (Or run **Claude Browser: Register MCP Server with Claude Code** from the Command Palette.)
@@ -90,7 +90,7 @@ cd claude-browser && npm install && ./ship.sh
 
 ### 🎯 Pick an element → Claude knows the code
 
-Click the crosshair (or <kbd>⌘</kbd><kbd>⇧</kbd><kbd>C</kbd>) and click anything. A **pick card** is @-mentioned in your Claude Code prompt:
+Click the crosshair in the page's toolbar (or <kbd>⌥</kbd><kbd>⇧</kbd><kbd>P</kbd>, or **Claude Browser: Pick Element** in the editor) and click anything. A **pick card** is @-mentioned in your Claude Code prompt:
 
 ```text
 [Picked in the browser — pick 3] option “Team $12/seat”, 117×64, selected
@@ -102,12 +102,9 @@ More only if needed: browser_inspect({pick: 3, aspect: styles|rules|layout|anima
 
 Then just say *"make this stand out more"*. Claude edits the right file without searching for it, and fetches styles, CSS rules, layout, event listeners or React props only when the task needs them.
 
-<img src="docs/images/panel-pick.jpg" alt="Pick mode highlighting a plan card in the panel" width="70%">
-
 - <kbd>↑</kbd>/<kbd>↓</kbd> widen to the parent / narrow back, <kbd>Shift</kbd>-click keeps picking, <kbd>Esc</kbd> cancels.
 - Works on disabled buttons, icons inside buttons, shadow DOM and same-origin iframes. The page never receives the click.
 - Source lines come from React's debug info mapped through your dev server's source maps (Vite, webpack, Next.js). No plugin or project setup.
-- **Right-click → Send this element to Claude** picks without entering pick mode.
 
 ### ✅ Claude verifies its own changes
 
@@ -129,7 +126,7 @@ One click shows the page at three sizes, live. Navigation, scrolling and in-app 
 | 📝 **Fill this form** | Fills the form with realistic test data that passes validation: names, emails, phone numbers, IBANs with valid check digits, published test card numbers, postal codes, dates, selects, checkboxes. Also **Fill with long text** (overflow testing) and **Clear**. Works with React-controlled inputs. |
 | ↔️ **Sweep sizes** | Animates the page from QHD down through laptops, tablets and phones to 320 px, pausing on each real device size. Finds the breakpoint that breaks. |
 | 📲 **Open on my phone** | QR code of the current page with `localhost` swapped for your LAN address, plus a hint if your dev server only listens on localhost. |
-| ✏️ **Mark up** (<kbd>⌘</kbd><kbd>⇧</kbd><kbd>S</kbd>) | Draw boxes and arrows on the page, add a note, send it to Claude with the elements under each mark. |
+| ✏️ **Mark up** (<kbd>⌥</kbd><kbd>⇧</kbd><kbd>S</kbd>) | Draw boxes and arrows on the page, add a note, send it to Claude with the elements under each mark. |
 | 🔴 **Errors badge** | Console errors and failed requests, with stacks mapped to your source. Click one to send it to Claude. |
 | 🛠 **DevTools** | The real Chrome DevTools for the shared tab. |
 
@@ -143,7 +140,7 @@ One click shows the page at three sizes, live. Navigation, scrolling and in-app 
 
 ### …and everything you'd expect from a browser
 
-Tabs and popups (OAuth works), address bar with history and inline completion, a start page listing the dev servers running on your machine, downloads, file uploads, camera and microphone, light/dark `prefers-color-scheme`, zoom, hard reload, clear site data, native-looking `<select>`/date/color pickers, and logins that persist across restarts. If the page hangs or Chrome crashes, the engine restarts it and reopens your tabs.
+It *is* Chrome, in its own window: tabs and popups (OAuth works), the address bar, downloads, file uploads, camera and microphone, zoom, native `<select>`/date/color pickers and the real DevTools, plus a start page listing the dev servers running on your machine, light/dark `prefers-color-scheme`, hard reload, clear site data, and logins that persist across restarts. Claude works in it without ever taking your mouse, keyboard or window focus, and several Claude chats can use it at once, each in its own tab. If Chrome crashes or stops answering, the engine restarts it and reopens your tabs.
 
 See the **[full reference](docs/REFERENCE.md)** for every detail.
 
@@ -151,7 +148,7 @@ See the **[full reference](docs/REFERENCE.md)** for every detail.
 
 ## 🤖 What Claude can do (MCP tools)
 
-Once registered, every Claude Code session gets these tools, all acting on the tab you're watching:
+Once registered, every Claude Code session gets these tools, all acting on the tab you're watching. A call with an argument a tool doesn't have is refused with the list of the ones it takes, so Claude corrects itself instead of running the tool without it.
 
 | Tool | Purpose |
 |---|---|
@@ -159,8 +156,8 @@ Once registered, every Claude Code session gets these tools, all acting on the t
 | `browser_snapshot` | Accessibility tree of the page with `ref`s to act on (cheap, text only) |
 | `browser_screenshot` | Screenshot of the page, an element, or all device sizes at once (`viewports: true`) |
 | `browser_click` · `browser_type` · `browser_press` · `browser_hover` · `browser_scroll` · `browser_select` · `browser_upload` | Interact like a user |
-| `browser_wait` | Wait for text, a selector, or the network to go idle |
-| `browser_evaluate` | Run JavaScript in the page |
+| `browser_wait` | Wait for text, a selector, a JavaScript expression, or a fixed time |
+| `browser_evaluate` | Run JavaScript in the page (up to 60 seconds; longer work is started and then waited for with `browser_wait`) |
 | `browser_console` | Console messages and exceptions, stacks mapped to source |
 | `browser_network` | Requests the page made, filterable; full headers, bodies and timing for one (secrets masked) |
 | `browser_picked` | What you picked, marked up or sent from the browser |
@@ -183,32 +180,21 @@ Once registered, every Claude Code session gets these tools, all acting on the t
 ## 🧩 How it works
 
 ```
- VS Code / Cursor panel ──ws──┐
- (more windows / panels) ─ws──┤
-                              ├── engine (Node) ── Chromium (its own profile)
+ VS Code / Cursor window ──ws──┐
+ (more editor windows) ───ws──┤
+                              ├── engine (Node) ── Chrome window (its own profile)
  Claude Code ── MCP stdio ────┘   127.0.0.1 only, random token
              (mcp/server.js)
 ```
 
-- A small **engine** owns one Chromium. The editor panel and Claude Code's MCP server both talk to it, so there's exactly one tab you both drive.
+- A small **engine** owns one Chromium, shown as a normal window you tile next to the editor. The editor extension and Claude Code's MCP server both talk to it, so there's exactly one tab you both drive, and picks land in the prompt of the editor window you used last.
 - It starts on demand (from the editor or from Claude's first tool call) and exits after 45 idle minutes. It listens on `127.0.0.1` only and every connection needs the token in `~/.claude-browser/token`.
 - The browser has its own profile in `~/.claude-browser/profile`: your logins persist, and your everyday Chrome is never touched.
-
-### Display modes
-
-Set `claudeBrowser.mode`:
-
-| Mode | What you get |
-|---|---|
-| `panel` *(default)* | Headless Chromium streamed into an editor panel, next to your code. |
-| `window` | Chromium as its own native window: always sharp, native popups and DevTools. Picks still go to Claude. The toolbar features above live here. |
-| `cursor` | Drives **Cursor's built-in Browser Tab** over CDP. Needs Cursor started with `--remote-debugging-port=9333`; the command **Claude Browser: Restart Cursor with Browser Control** does that for you (macOS). |
 
 ### Settings
 
 | Setting | Default | |
 |---|---|---|
-| `claudeBrowser.mode` | `panel` | `panel`, `window` or `cursor` (above) |
 | `claudeBrowser.homeUrl` | *(start page)* | URL to open when nothing is restored |
 | `claudeBrowser.onPick` | `mention` | Put the pick card in the prompt, copy it, or both |
 | `claudeBrowser.browser` | `auto` | `auto` downloads its own Chromium; `system` uses installed Chrome/Edge/Brave |
@@ -218,7 +204,7 @@ Set `claudeBrowser.mode`:
 
 ### Commands
 
-**Claude Browser: Open** · **Pick Element** · **Side by Side** · **Restart Browser Engine** · **Register MCP Server with Claude Code** · **Restart Cursor with Browser Control**
+**Claude Browser: Open** · **Pick Element** · **Side by Side** · **Restart Browser Engine** · **Register MCP Server with Claude Code**
 
 ---
 
@@ -239,7 +225,7 @@ Playwright-style MCP servers drive a browser you usually don't watch, and you ca
 <details>
 <summary><b>Which platforms are supported?</b></summary>
 
-macOS is the main, best-tested platform. Windows and Linux are supported by the engine and panel mode; `window` mode and the Cursor restart command are tested on macOS only. Reports and fixes are welcome.
+macOS is the main, best-tested platform. The engine also runs on Windows and Linux, but keeping the Chrome window from taking focus while Claude works is tested on macOS only. Reports and fixes are welcome.
 </details>
 
 <details>
@@ -268,11 +254,10 @@ Issues and pull requests are welcome. The code is plain JavaScript with no build
 
 | Path | What |
 |---|---|
-| `extension.js` | Editor side: panel, picks → Claude Code prompt, MCP registration |
-| `daemon/daemon.js` | The engine: Chromium, tabs, streaming, every tool |
-| `daemon/inpage.js` · `daemon/ui.js` · `daemon/fill.js` | Scripts injected into pages: picking, React inspection, toolbar, form filler |
+| `extension.js` | Editor side: commands, picks → Claude Code prompt, MCP registration |
+| `daemon/daemon.js` | The engine: Chromium, tabs, Claude sessions, every tool |
+| `daemon/inpage.js` · `daemon/ui.js` · `daemon/fill.js` · `daemon/shell.html` | Scripts injected into pages: picking, React inspection, toolbar, form filler; the side-by-side page |
 | `mcp/server.js` | MCP server that forwards Claude's tool calls to the engine |
-| `media/` | The panel UI |
 
 See [docs/REFERENCE.md](docs/REFERENCE.md#build-from-source) for running a separate test engine while you hack on it.
 

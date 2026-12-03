@@ -1,16 +1,14 @@
-// Claude Browser — editor side. Hosts the viewer panel, starts the shared engine,
-// and turns element picks into Claude Code prompt context.
+// Claude Browser — editor side. Starts the shared engine (Chrome runs as its
+// own window next to the editor), and turns element picks made in that window
+// into Claude Code prompt context.
 "use strict";
 
 const vscode = require("vscode");
 const fs = require("fs");
 const path = require("path");
 const os = require("os");
-const crypto = require("crypto");
 const { execFileSync } = require("child_process");
-const { ensureEngine, stopEngine, writeConfig, LOG_FILE, HOME } = require("./daemon/launcher.js");
-
-const VIEW_TYPE = "claudeBrowser.panel";
+const { ensureEngine, stopEngine, writeConfig, HOME } = require("./daemon/launcher.js");
 
 // A small log of what the editor side does (bridge, picks, mentions), next to
 // the engine's own log, for troubleshooting.
@@ -23,10 +21,8 @@ function xlog(...parts) {
     fs.appendFileSync(EXT_LOG, `[${new Date().toISOString()}] ${text}\n`);
   } catch {}
 }
-let panel = null;
 let engine = null;
 let ensuring = null;
-let extCtx = null;
 
 function cfg() {
   return vscode.workspace.getConfiguration("claudeBrowser");
@@ -61,85 +57,17 @@ async function getEngine(force) {
 function syncConfig() {
   const c = cfg();
   const custom = (c.get("chromePath") || "").trim();
-  return writeConfig({ homeUrl: (c.get("homeUrl") || "").trim(), browser: custom || c.get("browser") || "auto", mode: mode(), cursorPort: CURSOR_PORT });
+  return writeConfig({ homeUrl: (c.get("homeUrl") || "").trim(), browser: custom || c.get("browser") || "auto" });
 }
 
-const CURSOR_PORT = 9333;
-function mode() {
-  const m = cfg().get("mode");
-  return m === "window" || m === "cursor" ? m : "panel";
-}
-
-// Window and Cursor modes both drive a natively drawn browser through the bridge.
-function windowMode() {
-  return mode() !== "panel";
-}
-
-// Cursor mode needs Cursor started with --remote-debugging-port.
-async function cursorReachable() {
-  try {
-    const r = await fetch(`http://127.0.0.1:${CURSOR_PORT}/json/version`, { signal: AbortSignal.timeout(1500) });
-    return r.ok;
-  } catch {
-    return false;
-  }
-}
-
-// Quit this Cursor and start it again with the debugging port. Cursor restores
-// its windows and unsaved files as on any normal quit.
-// On quit Cursor kills the extension host's whole child tree (walked by parent
-// pid), so a plain detached child dies with it and nothing relaunches. The
-// outer shell backgrounds the real script and exits at once: the script is
-// adopted by launchd before the quit starts and ignores HUP/TERM.
-function restartCursorWithControl() {
-  const bundle = path.resolve(vscode.env.appRoot, "..", "..", "..");
-  if (process.platform !== "darwin" || !bundle.endsWith(".app")) {
-    return vscode.window.showErrorMessage(`Claude Browser: start ${vscode.env.appName} yourself with --remote-debugging-port=${CURSOR_PORT}`);
-  }
-  const q = s => `'${s.replace(/'/g, "'\\''")}'`;
-  const log = path.join(path.dirname(LOG_FILE), "restart.log");
-  const running = `pgrep -f ${q(bundle + "/Contents/MacOS/")} >/dev/null`;
-  const script = [
-    "trap '' HUP TERM",
-    `exec >${q(log)} 2>&1`,
-    "set -x",
-    "sleep 1",
-    `osascript -e ${q(`tell application "${bundle}" to quit`)}`,
-    `for i in $(seq 1 240); do ${running} || break; sleep 0.5; done`,
-    `if ${running}; then echo 'still running, not relaunching'; exit 1; fi`,
-    "sleep 0.5",
-    `open -a ${q(bundle)} --args --remote-debugging-port=${CURSOR_PORT}`,
-  ].join("\n");
-  try {
-    fs.mkdirSync(path.dirname(log), { recursive: true });
-  } catch {}
-  // The extension host runs with ELECTRON_RUN_AS_NODE=1 (and other VSCODE_*
-  // vars); `open` hands the caller's environment to the app, so Cursor would
-  // start as plain Node and exit at once. Start from a clean environment.
-  const env = {};
-  for (const k of ["HOME", "USER", "LOGNAME", "PATH", "TMPDIR", "LANG", "SHELL"]) if (process.env[k]) env[k] = process.env[k];
-  require("child_process")
-    .spawn("/bin/sh", ["-c", `/bin/sh -c ${q(script)} </dev/null >/dev/null 2>&1 &`], { detached: true, stdio: "ignore", env })
-    .unref();
-}
-
-async function offerCursorRestart() {
-  if (mode() !== "cursor" || (await cursorReachable())) return;
-  const go = "Restart Cursor";
-  const a = await vscode.window.showInformationMessage(
-    `Claude Browser drives Cursor's own Browser Tab, which needs Cursor started with browser control (--remote-debugging-port=${CURSOR_PORT}). Restart Cursor now? Open windows and unsaved files come back.`,
-    go
-  );
-  if (a === go) restartCursorWithControl();
-}
-
-// ---------- window mode: Chrome is its own window ----------
+// ---------- the bridge to the engine ----------
 // A light connection to the engine that receives picks made in the Chrome
-// window (and tells the engine which Cursor window was focused last).
+// window (and tells the engine which editor window was focused last).
 let bridge = null; // { ws, id }
 let bridgeTimer = null;
+let bridgeOff = false; // the extension is shutting down
 function connectBridge() {
-  if (!windowMode() || (bridge && bridge.ws.readyState <= 1)) return;
+  if (bridge && bridge.ws.readyState <= 1) return;
   clearTimeout(bridgeTimer);
   getEngine()
     .then(e => {
@@ -165,28 +93,26 @@ function connectBridge() {
         } else if (msg.t === "picked") {
           xlog("picked", msg.kind || "element", msg.id || "", msg.requester === b.id ? "for this window" : `for ${msg.requester} (this window is ${b.id})`);
           if (msg.requester === b.id) onPick(msg).catch(err => xlog("pick failed", err));
-        }
-        else if (msg.t === "openCursorBrowser") {
-          // The engine sends this to one window only (the one focused last).
-          vscode.commands.executeCommand("workbench.action.openBrowserEditor", { url: msg.url, inactive: !!msg.background }).then(undefined, err => console.error("[claude-browser]", err));
         } else if (msg.t === "toast" && msg.text && vscode.window.state.focused) vscode.window.setStatusBarMessage(`Claude Browser: ${msg.text}`, 5000);
       });
       ws.on("close", () => {
         if (bridge === b) bridge = null;
-        // The engine exited (idle or restart): come back while window mode is on.
-        if (windowMode()) bridgeTimer = setTimeout(() => {
-          engine = null;
-          connectBridge();
-        }, 3000);
+        // The engine exited (idle or restart): come back.
+        if (!bridgeOff)
+          bridgeTimer = setTimeout(() => {
+            engine = null;
+            connectBridge();
+          }, 3000);
       });
       ws.on("error", () => {});
     })
     .catch(() => {
-      if (windowMode()) bridgeTimer = setTimeout(connectBridge, 10000);
+      if (!bridgeOff) bridgeTimer = setTimeout(connectBridge, 10000);
     });
 }
 
 function disconnectBridge() {
+  bridgeOff = true;
   clearTimeout(bridgeTimer);
   if (bridge) {
     const b = bridge;
@@ -208,88 +134,7 @@ function bridgeSend(msg) {
 async function restartEngine() {
   await stopEngine(cfg().get("port"));
   engine = null;
-  if (panel) await sendConfig(panel, true);
-  else await getEngine(true);
-}
-
-function html(webview, port) {
-  const media = vscode.Uri.joinPath(extCtx.extensionUri, "media");
-  const base = webview.asWebviewUri(media).toString() + "/";
-  const nonce = crypto.randomBytes(16).toString("base64");
-  const csp = [
-    "default-src 'none'",
-    `img-src ${webview.cspSource} data: blob:`,
-    `style-src ${webview.cspSource} 'unsafe-inline'`,
-    `script-src 'nonce-${nonce}' ${webview.cspSource}`,
-    `font-src ${webview.cspSource}`,
-    `connect-src ws://127.0.0.1:${port} http://127.0.0.1:${port}`,
-    `frame-src http://127.0.0.1:${port}`,
-  ].join("; ");
-  return fs
-    .readFileSync(path.join(media.fsPath, "panel.html"), "utf8")
-    .replace("<!--CSP-->", `<meta http-equiv="Content-Security-Policy" content="${csp}">`)
-    .replace("<!--BASE-->", `<base href="${base}">`)
-    .replace("<!--CONFIG-->", `<script nonce="${nonce}">window.CB_CONFIG = ${JSON.stringify({ port })};</script>`)
-    .replace('<script src="panel.js">', `<script nonce="${nonce}" src="panel.js">`);
-}
-
-function setupPanel(p) {
-  panel = p;
-  const port = cfg().get("port");
-  p.iconPath = vscode.Uri.joinPath(extCtx.extensionUri, "media", "icon.svg");
-  p.webview.options = { enableScripts: true, localResourceRoots: [vscode.Uri.joinPath(extCtx.extensionUri, "media")] };
-  p.webview.html = html(p.webview, port);
-  p.onDidDispose(() => {
-    if (panel === p) panel = null;
-  });
-  p.webview.onDidReceiveMessage(msg => onPanelMessage(p, msg).catch(e => console.error("[claude-browser]", e)));
-}
-
-async function sendConfig(p, force) {
-  try {
-    const e = await getEngine(force);
-    p.webview.postMessage({ type: "config", port: e.port, token: e.token });
-  } catch (err) {
-    vscode.window.showErrorMessage(`Claude Browser: ${err.message}`, "Open log").then(a => {
-      if (a) vscode.window.showTextDocument(vscode.Uri.file(LOG_FILE));
-    });
-  }
-}
-
-let downTimer = null;
-async function onPanelMessage(p, msg) {
-  switch (msg.type) {
-    case "ready":
-      return sendConfig(p, false);
-    case "engineDown":
-      // Engine exited (idle/crash): restart it, at most every few seconds.
-      if (downTimer) return;
-      downTimer = setTimeout(() => (downTimer = null), 3000);
-      return sendConfig(p, true);
-    case "engineStuck":
-      // The engine holds its port but no longer answers: replace it.
-      if (downTimer) return;
-      downTimer = setTimeout(() => (downTimer = null), 5000);
-      return restartEngine();
-    case "external":
-      if (/^https?:/i.test(msg.url || "")) await vscode.env.openExternal(vscode.Uri.parse(msg.url));
-      return;
-    case "clipboard":
-      return vscode.env.clipboard.writeText(msg.text || "");
-    case "nav":
-      p.title = msg.title ? `Browser · ${msg.title}`.slice(0, 40) : "Browser";
-      return;
-    case "picked":
-      return onPick(msg.pick);
-    case "openFiles": {
-      const uris = await vscode.window.showOpenDialog({ canSelectMany: !!msg.multiple, openLabel: "Upload" });
-      p.webview.postMessage({ type: "files", paths: (uris || []).map(u => u.fsPath) });
-      return;
-    }
-    case "reveal":
-      if (msg.path) await vscode.commands.executeCommand("revealFileInOS", vscode.Uri.file(msg.path));
-      return;
-  }
+  await getEngine(true);
 }
 
 // ---------- picks → Claude Code ----------
@@ -328,16 +173,6 @@ function findClaudeTab() {
   }
   // Never used one in this window yet: a visible one, else the active one in its group.
   return all.find(t => t.group.activeTab === t && t.group.isActive) || all.find(t => t.group.activeTab === t) || null;
-}
-
-// Cursor mode: Cursor's own Browser Tab showing the page a pick came from.
-// It's no text, notebook or terminal editor, and its label is the page title.
-function findBrowserTab(title) {
-  if (mode() !== "cursor" || !title) return null;
-  const known = t =>
-    [vscode.TabInputText, vscode.TabInputTextDiff, vscode.TabInputNotebook, vscode.TabInputNotebookDiff, vscode.TabInputTerminal, vscode.TabInputCustom].some(C => C && t.input instanceof C);
-  const all = vscode.window.tabGroups.all.flatMap(g => g.tabs).filter(t => t.label === title && !known(t) && !isClaudeTab(t));
-  return all.find(t => t.group.activeTab === t) || all[0] || null;
 }
 
 const FOCUS_GROUP = ["First", "Second", "Third", "Fourth", "Fifth", "Sixth", "Seventh", "Eighth"];
@@ -489,24 +324,8 @@ async function onPick(pick) {
       await revealTab(session).catch(() => false);
       sessionCol = session.group.viewColumn;
     }
-    // Open the source in a group that hides neither the session nor the browser;
-    // with only those two groups, borrow the browser's and bring it back after.
-    const browserTab = !panel && findBrowserTab(pick.title);
-    const panelCol = (panel && panel.viewColumn) || (browserTab && browserTab.group.viewColumn);
-    const groups = vscode.window.tabGroups.all.map(g => g.viewColumn);
-    let column = groups.find(c => c !== sessionCol && c !== panelCol);
-    let restorePanel = false;
-    if (!column) {
-      if (sessionCol && panelCol && panelCol !== sessionCol) {
-        column = panelCol;
-        restorePanel = true;
-      } else if (sessionCol) {
-        column = vscode.ViewColumn.Beside;
-      } else {
-        column = panelCol === vscode.ViewColumn.One ? vscode.ViewColumn.Two : vscode.ViewColumn.One;
-      }
-    }
-    const wasOpen = vscode.window.tabGroups.all.some(g => g.viewColumn === column && g.tabs.some(t => t.input instanceof vscode.TabInputText && t.input.uri.toString() === doc.uri.toString()));
+    // Open the source in another group than the session's, so both stay in view.
+    const column = vscode.window.tabGroups.all.map(g => g.viewColumn).find(c => c !== sessionCol) || (sessionCol ? vscode.ViewColumn.Beside : vscode.ViewColumn.One);
     const editor = await vscode.window.showTextDocument(doc, { viewColumn: column, preserveFocus: false, preview: true });
     const lineIdx = Math.max(0, Math.min(doc.lineCount - 1, target.line - 1));
     const text = doc.lineAt(lineIdx).text;
@@ -516,17 +335,8 @@ async function onPick(pick) {
     editor.revealRange(new vscode.Range(start, end), vscode.TextEditorRevealType.InCenterIfOutsideViewport);
     try {
       await vscode.commands.executeCommand("claude-vscode.insertAtMention");
-      if (restorePanel && panel) panel.reveal(panelCol, true);
-      else if (restorePanel && browserTab && !wasOpen) {
-        // Cursor can't switch to its Browser Tab by index; closing the source
-        // file we just opened brings back what was in front before: the browser.
-        const opened = vscode.window.tabGroups.all
-          .flatMap(g => g.tabs)
-          .find(t => t.input instanceof vscode.TabInputText && t.input.uri.toString() === doc.uri.toString() && t.group.viewColumn === column);
-        if (opened) await vscode.window.tabGroups.close(opened, true).then(undefined, () => {});
-      }
       await focusClaude(session);
-      // Cursor is in the background during a window-mode pick (the click was in
+      // The editor is in the background during a pick (the click was in
       // Chrome). Focusing the source editor then marks Monaco focused without a
       // real focus event, and moving focus to Claude fires no blur, so the file
       // keeps its blinking caret and gets ⌘V / ⌘A even after you click the
@@ -543,21 +353,6 @@ async function onPick(pick) {
   } else {
     vscode.window.setStatusBarMessage("$(target) Element report copied — paste it into the Claude prompt", 4000);
   }
-}
-
-// ---------- commands ----------
-async function openPanel() {
-  if (panel) {
-    panel.reveal(undefined, false);
-    return panel;
-  }
-  const p = vscode.window.createWebviewPanel(VIEW_TYPE, "Browser", { viewColumn: vscode.ViewColumn.Beside, preserveFocus: false }, {
-    enableScripts: true,
-    retainContextWhenHidden: true,
-    localResourceRoots: [vscode.Uri.joinPath(extCtx.extensionUri, "media")],
-  });
-  setupPanel(p);
-  return p;
 }
 
 // ---------- MCP registration with Claude Code ----------
@@ -625,51 +420,19 @@ async function offerMcpRegistration(context) {
 }
 
 function activate(context) {
-  extCtx = context;
-  xlog("activate", require("./package.json").version, vscode.env.appName, `mode=${mode()}`);
+  xlog("activate", require("./package.json").version, vscode.env.appName);
   writeMcpShim(context.extensionPath);
   setTimeout(() => offerMcpRegistration(context).catch(() => {}), 3000);
   trackClaudeTab();
   context.subscriptions.push(vscode.window.tabGroups.onDidChangeTabs(trackClaudeTab), vscode.window.tabGroups.onDidChangeTabGroups(trackClaudeTab));
 
   context.subscriptions.push(
-    vscode.commands.registerCommand("claudeBrowser.open", async url => {
-      if (windowMode()) return bridgeSend({ t: "show", url: typeof url === "string" ? url : undefined });
-      const p = await openPanel();
-      if (typeof url === "string" && url) p.webview.postMessage({ type: "navigate", url });
-      return p;
-    }),
+    vscode.commands.registerCommand("claudeBrowser.open", url => bridgeSend({ t: "show", url: typeof url === "string" ? url : undefined })),
     vscode.workspace.onDidChangeConfiguration(e => {
-      if (!e.affectsConfiguration("claudeBrowser")) return;
-      if (e.affectsConfiguration("claudeBrowser.mode")) {
-        // Headless vs a visible window is a different Chrome start: restart now.
-        syncConfig();
-        disconnectBridge();
-        if (windowMode() && panel) panel.dispose();
-        restartEngine()
-          .then(() => {
-            if (windowMode()) {
-              connectBridge();
-              bridgeSend({ t: "show" });
-            }
-            vscode.window.setStatusBarMessage(`Claude Browser: ${mode()} mode`, 4000);
-            offerCursorRestart();
-          })
-          .catch(err => vscode.window.showErrorMessage(`Claude Browser: ${err.message}`));
-        return;
-      }
-      if (syncConfig()) vscode.window.setStatusBarMessage("Claude Browser: setting saved, applies after “Restart Browser Engine”", 5000);
+      if (e.affectsConfiguration("claudeBrowser") && syncConfig()) vscode.window.setStatusBarMessage("Claude Browser: setting saved, applies after “Restart Browser Engine”", 5000);
     }),
-    vscode.commands.registerCommand("claudeBrowser.pick", async () => {
-      if (windowMode()) return bridgeSend({ t: "pick", on: true });
-      const p = await openPanel();
-      p.webview.postMessage({ type: "pick", on: true });
-    }),
-    vscode.commands.registerCommand("claudeBrowser.multi", async () => {
-      if (windowMode()) return bridgeSend({ t: "multiToggle" });
-      await openPanel();
-      vscode.window.setStatusBarMessage("Claude Browser: use the side-by-side button (three bars) in the panel toolbar", 4000);
-    }),
+    vscode.commands.registerCommand("claudeBrowser.pick", () => bridgeSend({ t: "pick", on: true })),
+    vscode.commands.registerCommand("claudeBrowser.multi", () => bridgeSend({ t: "multiToggle" })),
     vscode.commands.registerCommand("claudeBrowser.restartDaemon", async () => {
       try {
         await restartEngine();
@@ -678,14 +441,9 @@ function activate(context) {
         vscode.window.showErrorMessage(`Claude Browser: ${err.message}`);
       }
     }),
-    vscode.commands.registerCommand("claudeBrowser.restartCursor", restartCursorWithControl),
     vscode.commands.registerCommand("claudeBrowser.registerMcp", registerMcp),
-    vscode.window.registerWebviewPanelSerializer(VIEW_TYPE, {
-      async deserializeWebviewPanel(p) {
-        if (windowMode()) return p.dispose();
-        setupPanel(p);
-      },
-    })
+    // Versions before 0.34 showed the browser in an editor panel: close one a workspace still remembers.
+    vscode.window.registerWebviewPanelSerializer("claudeBrowser.panel", { deserializeWebviewPanel: async p => p.dispose() })
   );
 
   const item = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
@@ -695,7 +453,7 @@ function activate(context) {
   item.show();
   context.subscriptions.push(item);
 
-  // Window mode: listen for picks from the Chrome window from the start.
+  // Listen for picks from the Chrome window from the start.
   context.subscriptions.push(
     vscode.window.onDidChangeWindowState(st => {
       if (st.focused && bridge && bridge.ws.readyState === 1) bridge.ws.send(JSON.stringify({ t: "focus" }));
@@ -703,11 +461,8 @@ function activate(context) {
     }),
     { dispose: disconnectBridge }
   );
-  if (windowMode()) {
-    syncConfig();
-    connectBridge();
-    offerCursorRestart();
-  }
+  syncConfig();
+  connectBridge();
 }
 
 function deactivate() {}

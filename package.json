@@ -1,8 +1,8 @@
 {
   "name": "claude-browser",
   "displayName": "Claude Browser",
-  "description": "A live browser inside VS Code and Cursor, shared with Claude Code: you and Claude see and drive the same tab. Pick elements into the prompt, verify changes after hot reload, measure, fill forms, test every screen size.",
-  "version": "0.31.1",
+  "description": "A live Chrome window next to VS Code and Cursor, shared with Claude Code: you and Claude see and drive the same tab. Pick elements into the prompt, verify changes after hot reload, measure, fill forms, test every screen size.",
+  "version": "0.34.4",
   "publisher": "mahan-sepehri",
   "license": "MIT",
   "engines": {
@@ -67,10 +67,6 @@
         "title": "Claude Browser: Restart Browser Engine"
       },
       {
-        "command": "claudeBrowser.restartCursor",
-        "title": "Claude Browser: Restart Cursor with Browser Control"
-      },
-      {
         "command": "claudeBrowser.registerMcp",
         "title": "Claude Browser: Register MCP Server with Claude Code"
       }
@@ -122,21 +118,6 @@
             "Use the Chrome, Edge or Brave installed on this machine and never download one."
           ],
           "description": "Which browser the engine runs."
-        },
-        "claudeBrowser.mode": {
-          "type": "string",
-          "enum": [
-            "panel",
-            "window",
-            "cursor"
-          ],
-          "default": "panel",
-          "enumDescriptions": [
-            "Headless Chrome streamed into a panel inside the editor (side-by-side view, custom popups).",
-            "Chrome as its own visible window next to the editor: drawn natively, always sharp, no streaming. Pick with ⌥⇧P in the page or “Claude Browser: Pick Element”; picks still go to the Claude prompt.",
-            "Cursor's own built-in Browser Tab, inside the editor: drawn natively by Cursor, driven by Claude over CDP. Needs Cursor started with --remote-debugging-port=9333 (“Claude Browser: Restart Cursor with Browser Control” does that)."
-          ],
-          "description": "Where the shared browser is shown. Changing it restarts the browser."
         },
         "claudeBrowser.chromePath": {
           "type": "string",

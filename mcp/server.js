@@ -1,25 +1,32 @@
 #!/usr/bin/env node
 // MCP (stdio) front for the Claude Browser engine. Every tool call is forwarded
-// to the shared engine, starting it if needed, so Claude and the editor panel
-// always look at the same tab.
+// to the shared engine, starting it if needed, so Claude and the user always
+// look at the same browser window.
 "use strict";
 
 const { McpServer } = require("@modelcontextprotocol/sdk/server/mcp.js");
 const { StdioServerTransport } = require("@modelcontextprotocol/sdk/server/stdio.js");
 const { z } = require("zod");
+const http = require("http");
+const crypto = require("crypto");
 const { ensureEngine, callTool } = require("../daemon/launcher.js");
 const VERSION = require("../package.json").version;
 
 const PORT = Number(process.env.CLAUDE_BROWSER_PORT || 47321);
+// One MCP server runs per Claude session: this id lets the engine tell the
+// sessions apart and give each its own tab when several work at once.
+const SESSION = crypto.randomBytes(8).toString("hex");
 
 const server = new McpServer(
   { name: "claude-browser", version: VERSION },
   {
     instructions: [
-      "Claude Browser is a browser tab shared with the user: they watch and drive it from their editor.",
+      "Claude Browser is a browser window shared with the user: a real Chrome window next to their editor that they watch and use themselves.",
       "A '[Picked in the browser — pick N]' card (in the prompt or in an @-mentioned pick file) is the element the user means. It is short on purpose: act on it directly, and call browser_inspect({pick: N, aspect}) only for the details the task needs. 'Code:' is where that element is used: edit there for a change to this one place; a shared component's own file changes every usage.",
       "If the user refers to something they picked, marked or sent from the browser and there is no card in the prompt, call browser_picked.",
       "After editing code that changes the page, check it with one browser_verify call (pass pick: N when working from a pick).",
+      "The browser_* tools never take the user's mouse, keyboard or window focus: they keep working in whatever app they are in. Don't ask them to wait or to look at the browser for a tool to work.",
+      "Several Claude sessions can use the browser at once. While another Claude session is working in the shared tab, this session is given a tab of its own (a tool result says so): a background tab of the same window that runs as if it were in view, where every browser_* tool works as usual. Keep to your own tabs then: never switch to, navigate or close a tab that browser_tabs marks as in use by another Claude session; for another page call browser_tabs with action new.",
     ].join("\n"),
   }
 );
@@ -30,21 +37,40 @@ async function call(name, args) {
     if (!engine) engine = await ensureEngine({ port: PORT, nodePath: process.execPath });
     let res;
     try {
-      res = await callTool(engine.port, engine.token, name, args);
+      res = await callTool(engine.port, engine.token, name, args, SESSION);
     } catch (e) {
+      // A call that timed out reached the engine and may still be running:
+      // sending it again would run the tool twice (and double the wait).
+      if (e.timedOut) throw e;
       // Engine may have exited (idle) — restart once.
       engine = await ensureEngine({ port: PORT, nodePath: process.execPath });
-      res = await callTool(engine.port, engine.token, name, args);
+      res = await callTool(engine.port, engine.token, name, args, SESSION);
     }
     if (res && res.error === "bad token") {
       engine = await ensureEngine({ port: PORT, nodePath: process.execPath });
-      res = await callTool(engine.port, engine.token, name, args);
+      res = await callTool(engine.port, engine.token, name, args, SESSION);
     }
     return { content: res.content || [{ type: "text", text: JSON.stringify(res) }], isError: !!res.isError };
   } catch (e) {
     return { content: [{ type: "text", text: `Claude Browser error: ${e.message}` }], isError: true };
   }
 }
+
+// Claude often calls a tool before its schema is in the prompt and guesses the
+// argument names. A guessed name must come back as an error that lists the real
+// ones: zod drops unknown keys by default, and the tool then ran without them.
+const registerTool = server.registerTool.bind(server);
+server.registerTool = (name, config, handler) => {
+  const shape = config.inputSchema || {};
+  const names = Object.keys(shape);
+  const errorMap = (issue, ctx) => ({
+    message:
+      issue.code === "unrecognized_keys"
+        ? `${name} has no argument ${issue.keys.map(k => `"${k}"`).join(", ")}. ${names.length ? `It takes: ${names.join(", ")}` : "It takes no arguments"}.`
+        : ctx.defaultError,
+  });
+  return registerTool(name, { ...config, inputSchema: z.object(shape, { errorMap }).strict() }, handler);
+};
 
 const target = {
   ref: z.string().optional().describe("Element ref from the latest browser_snapshot, e.g. 'e12' (preferred)"),
@@ -155,13 +181,14 @@ server.registerTool(
 server.registerTool(
   "browser_wait",
   {
-    description: "Wait for text to appear/disappear, a selector to become visible, or a fixed time.",
+    description: "Wait for one condition: text to appear or disappear, a selector to become visible, or a JavaScript expression to become truthy. With no condition, waits a fixed time. The result says how long it really waited.",
     inputSchema: {
-      text: z.string().optional(),
-      textGone: z.string().optional(),
-      selector: z.string().optional(),
-      ms: z.number().optional(),
-      timeout: z.number().optional().describe("Max wait in ms (default 10000)"),
+      text: z.string().optional().describe("Wait until this text is on the page"),
+      textGone: z.string().optional().describe("Wait until this text is no longer on the page"),
+      selector: z.string().optional().describe("Wait until this CSS selector's element is visible"),
+      expression: z.string().optional().describe("Wait until this JavaScript is truthy in the page, e.g. 'window.__done === true' (checked every 200 ms; an expression or a function body with `return`)"),
+      ms: z.number().optional().describe("Fixed wait when no condition is given (default 1000, at most 30000)"),
+      timeout: z.number().optional().describe("Max wait for a condition in ms (default 10000, at most 600000)"),
     },
   },
   args => call("wait", args)
@@ -170,7 +197,7 @@ server.registerTool(
 server.registerTool(
   "browser_evaluate",
   {
-    description: "Run JavaScript in the page and return the JSON result. Accepts an expression or a function body with `return`. Awaits promises.",
+    description: "Run JavaScript in the page and return the JSON result. Accepts an expression or a function body with `return`. Awaits promises, for at most 60 seconds: start longer work without awaiting it, keep its outcome on window, and wait for it with browser_wait({ expression }).",
     inputSchema: { expression: z.string() },
   },
   args => call("evaluate", args)
@@ -220,7 +247,6 @@ server.registerTool(
       types: z.array(z.string()).optional().describe("Resource types to list: fetch, xhr, document, script, stylesheet, image, font, websocket, other"),
       all: z.boolean().optional().describe("List every resource type, not only API calls and documents"),
       allTabs: z.boolean().optional().describe("Include requests from all tabs"),
-      panes: z.boolean().optional().describe("Side-by-side view: include the requests of the other device panes too, each row labelled with its pane"),
       sinceSeq: z.number().int().optional().describe("Only requests after this number (use the 'latest seq' of an earlier call to see what one action caused)"),
       limit: z.number().int().optional().describe("How many to list (default 40, newest)"),
       maxChars: z.number().int().optional().describe("With id: how much of each body to return (default 8000)"),
@@ -289,12 +315,12 @@ server.registerTool(
 server.registerTool(
   "browser_viewport",
   {
-    description: "Set a fixed viewport size (e.g. 390×844 mobile) or reset to follow the user's panel size. The panel shows the fixed size letterboxed.",
+    description: "Set a fixed viewport size (e.g. 390×844 mobile) or reset to follow the size of the browser window.",
     inputSchema: {
       width: z.number().int().optional(),
       height: z.number().int().optional(),
       mobile: z.boolean().optional().describe("Emulate a mobile device (meta viewport, mobile UA behaviours)"),
-      reset: z.boolean().optional().describe("Follow the panel size again"),
+      reset: z.boolean().optional().describe("Follow the window's size again"),
       multi: z.boolean().optional().describe("true: show mobile, tablet and desktop side by side (393×852, 820×1180 and 1280×800 unless other sizes were chosen, see sizes), with navigation and scrolling kept in sync; the shared tab becomes the desktop one. false: back to a single view."),
       sizes: z
         .record(z.object({ width: z.number(), height: z.number(), name: z.string().optional() }).nullable())
@@ -308,7 +334,8 @@ server.registerTool(
 server.registerTool(
   "browser_tabs",
   {
-    description: "List, open, switch or close tabs. The active tab is the one the user sees and that every other browser_* tool acts on. Links with target=_blank and window.open popups open new tabs automatically.",
+    description:
+      "List, open, switch or close tabs. The active tab (▶) is the one every other browser_* tool of this session acts on, and normally the one the user sees. When the browser is its own window and the user is in another app, a tab you open or switch to stays a background tab instead of coming in front of them: the tools work on it the same, and the list says so. With several Claude sessions at work, the list marks the tabs in use by another session (leave those alone: switching to or closing them is refused) and this session's own tabs; while another session has the shared tab, action new opens a tab of this session's own. Links with target=_blank and window.open popups open new tabs automatically.",
     inputSchema: {
       action: z.enum(["list", "new", "switch", "close"]).optional().describe("Default list"),
       index: z.number().int().optional().describe("Tab index from the list (for switch/close; close defaults to the active tab)"),
@@ -335,7 +362,7 @@ server.registerTool(
 server.registerTool(
   "browser_select",
   {
-    description: "Choose an option in a native <select> by value or visible label (native dropdowns can't be clicked open in the headless tab).",
+    description: "Choose an option in a native <select> by value or visible label (the list of a native dropdown is drawn by the system, outside the page, so it can't be clicked).",
     inputSchema: {
       option: z.string().describe("Option value or (partial) label"),
       ref: z.string().optional(),
@@ -356,7 +383,7 @@ server.registerTool(
 
 server.registerTool(
   "browser_status",
-  { description: "Engine and browser version, current URL, whether the page is responding, viewport, and how many viewer panels are connected.", inputSchema: {} },
+  { description: "Engine and browser version, current URL, whether the page is responding, viewport, and how many editor windows are connected.", inputSchema: {} },
   args => call("status", args)
 );
 
@@ -368,6 +395,30 @@ server.registerTool(
   },
   args => call("restart", args)
 );
+
+// The session is over: tell the engine, so it closes the tabs this session had to itself.
+let ended = false;
+function endSession() {
+  if (ended) return;
+  ended = true;
+  const done = () => process.exit(0);
+  if (!engine) return done();
+  const body = JSON.stringify({ session: SESSION });
+  const req = http.request(
+    { host: "127.0.0.1", port: engine.port, path: "/api/session-end", method: "POST", headers: { "content-type": "application/json", "content-length": Buffer.byteLength(body), "x-cb-token": engine.token }, timeout: 800 },
+    res => {
+      res.resume();
+      res.on("end", done);
+    }
+  );
+  req.on("error", done);
+  req.on("timeout", () => (req.destroy(), done()));
+  req.end(body);
+  setTimeout(done, 1200).unref();
+}
+process.stdin.on("end", endSession);
+process.stdin.on("close", endSession);
+for (const sig of ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(sig, endSession);
 
 server.connect(new StdioServerTransport()).catch(e => {
   process.stderr.write(`claude-browser mcp failed: ${e.stack}\n`);

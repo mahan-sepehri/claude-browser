@@ -1,7 +1,8 @@
 #!/usr/bin/env node
-// Claude Browser engine: one headless Chrome tab shared by every viewer panel
-// (WebSocket, live screencast + input) and by Claude (HTTP tool API used by
-// the MCP server). Started on demand by the editor extension or the MCP server.
+// Claude Browser engine: one Chrome window shared by the user (who sees and
+// drives it directly, with the engine's toolbar in every page) and by Claude
+// (HTTP tool API used by the MCP server). Started on demand by the editor
+// extension or the MCP server.
 "use strict";
 
 const http = require("http");
@@ -11,7 +12,8 @@ const os = require("os");
 const { qrSvg } = require("./qr.js");
 const path = require("path");
 const crypto = require("crypto");
-const { execSync, execFileSync } = require("child_process");
+const { execSync, execFileSync, execFile } = require("child_process");
+const { AsyncLocalStorage } = require("async_hooks");
 const { WebSocketServer } = require("ws");
 const puppeteer = require("puppeteer-core");
 
@@ -26,10 +28,9 @@ const PID_FILE = path.join(HOME, "engine.pid");
 const SESSION_FILE = path.join(HOME, "session.json");
 const SHOTS_DIR = path.join(HOME, "screenshots");
 const INPAGE = fs.readFileSync(path.join(__dirname, "inpage.js"), "utf8");
-// Window mode: the toolbar shown in the page, and the side-by-side page.
+// The toolbar shown in the page, and the side-by-side page.
 const UI_SCRIPT = fs.readFileSync(path.join(__dirname, "fill.js"), "utf8") + "\n" + fs.readFileSync(path.join(__dirname, "ui.js"), "utf8");
 const SHELL_HTML = fs.readFileSync(path.join(__dirname, "shell.html"), "utf8");
-const MEDIA_DIR = path.join(__dirname, "..", "media");
 // Settings written by the editor extension (the MCP server can start us too).
 const CONFIG = (() => {
   try {
@@ -42,47 +43,19 @@ const START_URL = `http://127.0.0.1:${PORT}/start`;
 const HOME_URL = process.env.CLAUDE_BROWSER_HOME_URL || CONFIG.homeUrl || START_URL;
 const BROWSER_MODE = process.env.CLAUDE_BROWSER_ENGINE || CONFIG.browser || "auto";
 const IDLE_EXIT_MS = 45 * 60 * 1000;
-// "window": Chrome runs as a normal visible window next to the editor (drawn
-// natively: sharp, no streaming). "panel" (default): headless, streamed into
-// the editor panel.
-// "cursor": no Chrome of our own. The engine attaches over CDP to Cursor's
-// built-in Browser Tab (Cursor started with --remote-debugging-port), so the
-// page is drawn natively inside the editor. Everything else is window mode.
-const CURSOR_MODE = (process.env.CLAUDE_BROWSER_MODE || CONFIG.mode) === "cursor";
-const CURSOR_PORT = Number(process.env.CLAUDE_BROWSER_CURSOR_PORT || CONFIG.cursorPort) || 9333;
-// Cursor's docked DevTools for a Browser Tab is a webview target too: never a tab.
-const isDevtoolsUrl = url => /^(devtools|chrome-devtools):/.test(url || "");
-const WINDOW_MODE = CURSOR_MODE || (process.env.CLAUDE_BROWSER_MODE || CONFIG.mode) === "window";
+// Chrome runs as a normal visible window next to the editor. Claude's work
+// never pulls that window in front of the app the user is typing in: Chrome
+// starts without taking the focus, a tab Claude opens or switches to while the
+// user is elsewhere stays a background tab (kept running as if it were in
+// view), and a tab is only raised when Chrome is the front app already or the
+// user asks for it.
+// macOS: `lsappinfo` tells which app is in front without any permission.
+const lsappinfo = args => new Promise(res => execFile("/usr/bin/lsappinfo", args, { timeout: 1500, encoding: "utf8" }, (err, out) => res(err ? "" : String(out).trim())));
+const asnOf = s => (/ASN:0x[0-9a-f]+-0x[0-9a-f]+/i.exec(s || "") || [""])[0];
 const DEFAULT_VIEWPORT = { width: 1280, height: 800, dpr: 1 };
 const DOWNLOAD_DIR = process.env.CLAUDE_BROWSER_DOWNLOADS || path.join(os.homedir(), "Downloads");
-const DOWNLOAD_TMP = path.join(HOME, "downloads-tmp");
-const PERMS_FILE = path.join(HOME, "permissions.json");
 const HISTORY_FILE = path.join(HOME, "history.json");
 const HISTORY_MAX = 3000;
-// Live frames trade a little sharpness for speed; once the page stops moving
-// a crisp still replaces the last one.
-const STREAM_QUALITY = Math.min(95, Math.max(30, Number(CONFIG.streamQuality) || 72));
-const SHARP_AFTER_MS = 160;
-// Headless Chrome's screencast ignores the emulated deviceScaleFactor and
-// always sends frames at the scale Chrome was started with (1x unless forced),
-// which a retina panel then stretches 2x. So Chrome starts at the scale the
-// panel last reported (saved in display.json). The emulated scale must never
-// be lower than that start scale: Chrome then reports frame sizes divided by
-// it after a scroll, and the panel shows the page shrunk.
-const DISPLAY_FILE = path.join(HOME, "display.json");
-function readRenderScale() {
-  let v = Number(process.env.CLAUDE_BROWSER_RENDER_SCALE || CONFIG.renderScale);
-  if (!v) {
-    try {
-      v = Math.round(Number(JSON.parse(fs.readFileSync(DISPLAY_FILE, "utf8")).dpr));
-    } catch {}
-  }
-  return Math.min(3, Math.max(1, v || 1));
-}
-let RENDER_SCALE = readRenderScale();
-// Stills up to this many device pixels are lossless PNG, larger ones JPEG 96.
-const PNG_STILL_MAX_PIXELS = 12e6;
-const ZOOMS = [0.5, 0.67, 0.75, 0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3];
 
 // Side-by-side view: the widest selected device is the shared tab itself,
 // the others are extra pages that follow its address and scroll position.
@@ -145,15 +118,6 @@ function withTimeout(promise, ms, what) {
   ]).finally(() => clearTimeout(timer));
 }
 
-// Dev servers get camera/mic without asking; everything else asks in the panel.
-function isLocalOrigin(origin) {
-  try {
-    const h = new URL(origin).hostname;
-    return /^(localhost|127\.\d+\.\d+\.\d+|\[::1\]|0\.0\.0\.0|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+)$/.test(h) || h.endsWith(".local") || h.endsWith(".localhost");
-  } catch {
-    return false;
-  }
-}
 
 fs.mkdirSync(HOME, { recursive: true });
 
@@ -174,6 +138,48 @@ function getToken() {
 const TOKEN = getToken();
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
+// How long Chrome may take to answer one protocol call (an evaluate included).
+const PROTOCOL_TIMEOUT = 60000;
+const WAIT_ARGS = ["text", "textGone", "selector", "expression", "ms", "timeout"];
+const WAIT_FIXED_MAX = 30000; // browser_wait({ ms })
+const { WAIT_MAX } = require("./launcher.js"); // browser_wait with a condition; the caller's request timeout follows it
+// Runs in the page: one check of a browser_wait condition.
+// → { ok } | { ok: false, threw } | { fatal } (asking again cannot help)
+const waitProbe = async (kind, arg) => {
+  const body = document.body;
+  if (kind === "text") return { ok: !!body && body.innerText.includes(arg) };
+  if (kind === "textGone") return { ok: !body || !body.innerText.includes(arg) };
+  if (kind === "selector") {
+    let el;
+    try {
+      el = document.querySelector(arg);
+    } catch (e) {
+      return { fatal: `"${arg}" is not a valid CSS selector.` };
+    }
+    if (!el) return { ok: false };
+    const st = getComputedStyle(el);
+    const box = el.getBoundingClientRect();
+    return { ok: st.visibility !== "hidden" && st.visibility !== "collapse" && box.width > 0 && box.height > 0 };
+  }
+  let fn;
+  try {
+    // eslint-disable-next-line no-new-func
+    fn = new Function(`return (async () => { return (${arg}\n); })()`);
+  } catch {
+    try {
+      // Not a single expression: a function body with `return`, as in browser_evaluate.
+      // eslint-disable-next-line no-new-func
+      fn = new Function(`return (async () => { ${arg}\n })()`);
+    } catch (e) {
+      return { fatal: `The expression does not parse: ${e.message}` };
+    }
+  }
+  try {
+    return { ok: !!(await fn()) };
+  } catch (e) {
+    return { ok: false, threw: String((e && e.message) || e).slice(0, 200) };
+  }
+};
 
 // ---------- URL history (address bar suggestions) ----------
 // Own small store (Chrome's History DB is locked while it runs).
@@ -450,7 +456,7 @@ function snapDiff(b, a) {
   return out;
 }
 
-// Size sweep (window mode toolbar): from the window's size down through
+// Size sweep (the toolbar): from the window's size down through
 // common devices to the first iPhone SE, by emulating the page's size. Three
 // groups, widest first. Within a group width and height only shrink; the
 // height grows only on stepping to the next group (laptops → the largest
@@ -512,10 +518,20 @@ function sweepPath(w0, h0) {
 
 const SWEEP_BASE = 400; // CSS px of the path per second at 1×
 const SWEEP_DWELL = 250; // ms held at each device at 1×
+// Several Claude sessions at once: each tool call runs in the
+// context of its session, and the tab that session works in (see Engine.cur).
+const toolCtx = new AsyncLocalStorage();
+// How long the shared tab stays a session's after its last tool call there.
+const SHARED_HOLD_MS = Number(process.env.CLAUDE_BROWSER_SHARED_HOLD_MS) || 10 * 60 * 1000;
+// Tools that need no tab of their own: they neither claim the shared tab nor open one.
+const TABLESS_TOOLS = new Set(["status", "restart", "picked", "downloads", "tabs"]);
 const SWEEP_SPEEDS = [0.25, 0.5, 1, 2, 4];
 
 // Tools that change the page: browser_verify looks for code changes after the last of these.
 const ACTING_TOOLS = new Set(["navigate", "click", "type", "press", "scroll", "select", "upload", "hover", "viewport", "tabs", "restart"]);
+const CHOOSER_TOOLS = new Set(["click", "type", "press"]);
+// Tools whose action can make a page open a popup (see toolGuard).
+const GUARDED_TOOLS = new Set(["navigate", "click", "type", "press", "select", "upload", "evaluate", "tabs"]);
 
 const INSPECT_ASPECTS = ["styles", "rules", "layout", "animation", "events", "html", "react", "source"];
 function pickCard(p) {
@@ -567,10 +583,10 @@ class Engine {
     this.browser = null;
     this.browserCdp = null;
     this.launching = null;
-    this.tabs = []; // [{ id, page, cdp, nav, lastFrame, pageScale, mainFrameId, screencasting, pendingChooser }]
+    this.tabs = []; // [{ id, page, cdp, nav, mainFrameId, pendingChooser, … }]
     this.active = null;
-    this.clients = new Map(); // id -> { ws, viewport }
-    this.activeClient = null; // whose size drives the viewport
+    this.clients = new Map(); // editor windows (their bridge connection): id -> { ws }
+    this.activeClient = null; // the editor window focused last: it gets the picks
     this.override = null; // { width, height, mobile } fixed device size
     this.effective = { ...DEFAULT_VIEWPORT, mobile: false };
     this.logs = [];
@@ -579,21 +595,19 @@ class Engine {
     this.pickSeq = 0;
     this.pickRequester = null;
     this.downloads = []; // newest first
-    this.lastUserInput = { at: 0, client: null };
-    this.recentInput = [];
     this.lastActivity = Date.now();
-    this.cursor = "default";
-    this.permPending = new Map(); // id -> { tab, pageId, origin, kinds }
-    this.permSeq = 0;
-    this.frameSeq = 0;
-    this.pendingAcks = new Map(); // frame seq -> ack to Chrome
-    this.zoom = 1;
+    this.screenDpr = 1; // the window's real pixel ratio, as last measured
     this.colorScheme = ""; // "" (system) | "light" | "dark"
     this.browserInfo = null; // { kind, version, executablePath }
     this.expectedStop = false; // we closed the browser ourselves
     this.recovering = null;
     this.pingFails = 0;
-    this.status = null; // last { state, text, progress } shown to viewers
+    this.heardAt = 0; // when Chrome last sent us anything at all
+    this.heard = () => {
+      this.heardAt = Date.now();
+    };
+    this.busyLogged = 0;
+    this.statusText = "";
     this.restore = null; // { urls, active } to reopen after a (re)launch
     this.errorSeq = 0;
     this.net = []; // network log entries, oldest first
@@ -601,17 +615,16 @@ class Engine {
     this.devEvents = []; // dev server updates seen on the page's HMR socket: { kind, files, error, at, seq, tab }
     this.lastAct = { at: Date.now() - 60000, seq: 0 }; // end of the last tool call that acted on the page
     this.busyTools = 0;
+    this.sessions = new Map(); // Claude sessions (one per MCP server): id -> { id, n, tab, at, url }
+    this.sessionSeq = 0;
+    this.sharedBy = null; // { id, at }: the session that last worked in the shared tab
+    this.recentTools = []; // the last tool calls (name, session, time), for diagnosing
     this.verifyBases = new Map(); // browser_verify target (ref/selector/text) -> its last snapshot
-    this.mirrors = []; // extra pages of the side-by-side view (not tabs)
     this.multi = null; // { keys: [...], prevOverride }
-    // Scale the side-by-side panes are shown at in the panel (≤ 1). The panes
-    // render at it, so Chrome rasterizes text at the size you see instead of
-    // the panel shrinking a full-size picture.
-    this.multiViewScale = 1;
     this.sizes = {}; // device key -> { width, height, name } chosen instead of the default
-    this.uiPrefs = {}; // window mode toolbar: { pos: { fx, fy }, collapsed }
-    this.multiScaleMode = "fit"; // window mode side-by-side: "fit" | "0.5" | "0.75" | "1"
-    this.touchPanes = true; // window mode side-by-side: phone and tablet panes act as touch devices
+    this.uiPrefs = {}; // the toolbar: { pos: { fx, fy }, collapsed }
+    this.multiScaleMode = "fit"; // side-by-side view: "fit" | "0.5" | "0.75" | "1"
+    this.touchPanes = true; // side-by-side view: phone and tablet panes act as touch devices
     try {
       const sess = JSON.parse(fs.readFileSync(SESSION_FILE, "utf8")) || {};
       const kept = sess.sizes || {};
@@ -620,32 +633,30 @@ class Engine {
       if (sess.multiScale) this.multiScaleMode = String(sess.multiScale);
       if (sess.touchPanes === false) this.touchPanes = false;
     } catch {}
-    this.lastInputTab = null; // pane the user last touched: it leads scroll sync
-    try {
-      this.permDecisions = JSON.parse(fs.readFileSync(PERMS_FILE, "utf8"));
-    } catch {
-      this.permDecisions = {}; // origin -> "allow" | "block"
-    }
   }
 
-  // The active tab's state, used everywhere the engine talks about "the page".
+  // The tab "the page" means: inside a tool call of a Claude session that has
+  // a tab of its own, that tab; everywhere else the shared (active) tab.
+  get cur() {
+    const c = toolCtx.getStore();
+    const own = c && c.live && c.s ? c.s.tab : null;
+    return own && this.tabs.includes(own) ? own : this.active;
+  }
   get page() {
-    return this.active ? this.active.page : null;
+    const t = this.cur;
+    return t ? t.page : null;
   }
   get cdp() {
-    return this.active ? this.active.cdp : null;
+    const t = this.cur;
+    return t ? t.cdp : null;
   }
   get nav() {
-    return this.active ? this.active.nav : blankNav();
-  }
-  get lastFrame() {
-    return this.active ? this.active.lastFrame : null;
-  }
-  get pageScale() {
-    return (this.active && this.active.pageScale) || 1;
+    const t = this.cur;
+    return t ? t.nav : blankNav();
   }
   get targetId() {
-    return this.active ? this.active.id : null;
+    const t = this.cur;
+    return t ? t.id : null;
   }
 
   touch() {
@@ -655,12 +666,6 @@ class Engine {
   // ---------- lifecycle ----------
   async ensure() {
     if (this.page && !this.page.isClosed() && this.browser && this.browser.connected) return this.page;
-    // Cursor mode: between a view being torn down and rebuilt there is no tab
-    // for a moment. Wait for it rather than opening another Browser Tab.
-    if (CURSOR_MODE && this.browser && this.browser.connected && !this.launching) {
-      const t = await this.waitCursorReplacement();
-      if (t) return t.page;
-    }
     if (!this.launching) {
       this.launching = (this.browser && this.browser.connected ? this.newTab(START_URL) : this.launch()).finally(() => {
         this.launching = null;
@@ -670,13 +675,17 @@ class Engine {
     return this.page;
   }
 
-  setStatus(state, text, progress) {
-    this.status = state === "ok" ? null : { state, text, progress };
-    this.broadcast({ t: "status", state, text: text || "", progress });
+  // What the browser is doing while it is not simply running: to the log, and
+  // (tell) to the editor's status bar, as there is no window to show it in.
+  setStatus(text, tell) {
+    if (text && text !== this.statusText) {
+      log("status:", text);
+      if (tell) this.broadcast({ t: "toast", text });
+    }
+    this.statusText = text || "";
   }
 
   killChrome() {
-    if (CURSOR_MODE) return; // the browser is Cursor itself: never kill it
     try {
       execSync(`pkill -9 -f -- "--user-data-dir=${PROFILE}"`, { stdio: "ignore" });
     } catch {}
@@ -687,9 +696,9 @@ class Engine {
   async chooseBrowser() {
     let pick = await chromium.pickBrowser(BROWSER_MODE);
     if (pick.needsInstall && !pick.executablePath) {
-      this.setStatus("downloading", "Downloading the browser (one time, about 200 MB)…", 0);
+      this.setStatus("Downloading the browser (one time, about 200 MB)…", true);
       try {
-        const b = await chromium.installManaged(f => this.setStatus("downloading", "Downloading the browser (one time, about 200 MB)…", f));
+        const b = await chromium.installManaged(() => {});
         pick = { ...b, needsInstall: false };
       } catch (e) {
         throw new Error(`Could not download a browser (${e.message.split("\n")[0]}), and no Chrome, Edge or Brave is installed.`);
@@ -712,7 +721,6 @@ class Engine {
   }
 
   async launch() {
-    if (CURSOR_MODE) return this.connectCursor();
     this.killChrome();
     await sleep(300);
     try {
@@ -723,34 +731,13 @@ class Engine {
     const executablePath = pick.executablePath;
     this.executablePath = executablePath;
     this.browserInfo = pick;
-    this.setStatus("starting", "Starting the browser…");
+    this.setStatus("Starting the browser…");
     log("launching", pick.kind, pick.version || "", executablePath);
     this.tabs = [];
     this.active = null;
-    this.mirrors = [];
     this.expectedStop = false;
-    const args = WINDOW_MODE
-      ? [
-          "--no-first-run",
-          "--no-default-browser-check",
-          "--disable-features=Translate,MediaRouter",
-          "--autoplay-policy=no-user-gesture-required",
-          "--disable-infobars",
-          "--window-size=1440,1000",
-        ]
-      : [
-          "--no-first-run",
-          "--no-default-browser-check",
-          "--hide-scrollbars",
-          "--disable-features=Translate,MediaRouter",
-          "--autoplay-policy=no-user-gesture-required",
-          // Headless has no permission UI; the page script gates access instead.
-          "--auto-accept-camera-and-microphone-capture",
-          // Our own build has no Google API keys and would nag about them.
-          "--disable-infobars",
-          `--window-size=${DEFAULT_VIEWPORT.width},${DEFAULT_VIEWPORT.height}`,
-          `--force-device-scale-factor=${(RENDER_SCALE = readRenderScale())}`,
-        ];
+    this.chromeAsnValue = "";
+    const args = ["--no-first-run", "--no-default-browser-check", "--disable-features=Translate,MediaRouter", "--autoplay-policy=no-user-gesture-required", "--disable-infobars", "--window-size=1440,1000"];
     let browser = null;
     if (process.platform === "darwin" && /\.app\//.test(executablePath)) {
       try {
@@ -763,12 +750,12 @@ class Engine {
     if (!browser) {
       browser = await puppeteer.launch({
         executablePath,
-        headless: !WINDOW_MODE,
+        headless: false,
         userDataDir: PROFILE,
-        // Puppeteer mutes headless audio by default; we want to hear the page.
+        // Puppeteer mutes the audio by default; we want to hear the page.
         ignoreDefaultArgs: ["--mute-audio"],
         defaultViewport: null,
-        protocolTimeout: 60000,
+        protocolTimeout: PROTOCOL_TIMEOUT,
         args,
       });
     }
@@ -781,29 +768,39 @@ class Engine {
     }
     browser.on("disconnected", () => this.onBrowserGone(browser));
     browser.on("targetcreated", t => this.onTargetCreated(t).catch(e => log("targetcreated", e)));
-    if (WINDOW_MODE) {
-      browser.on("targetdestroyed", () => {
-        const tab = this.active;
-        if (tab && tab.devtoolsId) this.devtoolsAlive(tab).then(alive => !alive && this.pushUi(tab), () => {});
-      });
-    }
+    browser.on("targetdestroyed", () => {
+      const tab = this.active;
+      if (tab && tab.devtoolsId) this.devtoolsAlive(tab).then(alive => !alive && this.pushUi(tab), () => {});
+    });
     await this.setupDownloads();
 
+    // Only a start the user asked for (the Open command, a restart from the
+    // window itself) may put the window in front.
+    const front = !!this.wantFront;
+    this.wantFront = false;
     const pages = await browser.pages();
-    const page = pages[0] || (await browser.newPage());
+    const page = pages[0] || (await this.openPage());
     for (const extra of pages.slice(1)) await extra.close().catch(() => {});
     const tab = await this.addTab(page);
-    await this.activate(tab);
+    await this.activate(tab, { user: front });
 
     // Reopen what was open before (a crash, a restart, or the last run).
     const restore = this.restore || this.readSession();
     this.restore = null;
-    const urls = restore && restore.urls && restore.urls.length ? restore.urls : [HOME_URL];
+    let urls = restore && restore.urls && restore.urls.length ? restore.urls : [HOME_URL];
+    let activeIdx = Math.min(urls.length - 1, Math.max(0, (restore && restore.active) || 0));
+    if (!front && activeIdx > 0) {
+      // Showing another tab than the window's first one would bring Chrome to
+      // the front: the tab that was in use is opened first instead.
+      urls = [urls[activeIdx], ...urls.filter((_, i) => i !== activeIdx)];
+      activeIdx = 0;
+    }
     const open = (p, url) => {
       if (!url || url === "about:blank") return Promise.resolve();
       return p.goto(url, { waitUntil: "domcontentloaded", timeout: 30000 }).catch(e => log("open", url, e.message.split("\n")[0]));
     };
     const firstLoad = open(page, urls[0]);
+    this.firstLoad = firstLoad;
     for (const url of urls.slice(1, 12)) {
       try {
         const t = await this.newTab(null, { background: true });
@@ -812,114 +809,24 @@ class Engine {
         log("restore tab", e.message);
       }
     }
-    const wanted = this.tabs[Math.min(this.tabs.length - 1, Math.max(0, (restore && restore.active) || 0))];
-    if (wanted && wanted !== this.active) await this.activate(wanted);
-    if (this.multi && WINDOW_MODE) {
+    const wanted = this.tabs[Math.min(this.tabs.length - 1, activeIdx)];
+    if (wanted && wanted !== this.active) await this.activate(wanted, { user: front });
+    if (this.multi) {
       // The side-by-side page wraps the page that was open: wait for it.
       const keys = this.multi.keys;
       this.override = this.multi.prevOverride;
       this.multi = null;
       firstLoad.then(() => this.setMulti(keys)).catch(e => log("multi restore", e.message));
-    } else if (this.multi) {
-      const keys = this.multi.keys;
-      this.override = this.multi.prevOverride;
-      this.multi = null;
-      // The shared tab first (unless it has finished loading already).
-      const first = this.active;
-      if (first) this.loadInTurn(first, () => first.page.evaluate(() => document.readyState !== "complete" && location.href !== "about:blank").catch(() => true));
-      this.setMulti(keys).catch(e => log("multi restore", e.message));
     }
-    this.setStatus("ok");
+    this.setStatus("");
     return page;
-  }
-
-  // Cursor mode: attach to the Browser Tabs of a Cursor started with
-  // --remote-debugging-port. Only `webview` targets are touched (Cursor's own
-  // windows and extension webviews are other types), and nothing is ever
-  // closed or killed: Cursor owns the tabs, we only drive them.
-  async connectCursor() {
-    this.setStatus("starting", "Connecting to Cursor's browser…");
-    this.tabs = [];
-    this.active = null;
-    this.mirrors = [];
-    this.expectedStop = false;
-    let version;
-    try {
-      version = await withTimeout(fetch(`http://127.0.0.1:${CURSOR_PORT}/json/version`).then(r => r.json()), 3000, "cursor");
-    } catch {
-      this.setStatus("stopped", "Cursor isn't running with browser control");
-      throw new Error(`Cursor isn't reachable on port ${CURSOR_PORT}. Run “Claude Browser: Restart Cursor with Browser Control” from the command palette (it restarts Cursor with --remote-debugging-port=${CURSOR_PORT}).`);
-    }
-    const browser = await puppeteer.connect({
-      browserWSEndpoint: version.webSocketDebuggerUrl,
-      defaultViewport: null,
-      protocolTimeout: 60000,
-      // No targetFilter: webviews are attached through their Cursor window, so
-      // filtering the window out hides them too. Only webviews become tabs.
-    });
-    this.browser = browser;
-    this.browserInfo = { kind: "cursor", version: (version.Browser || "").replace("Chrome/", "Chromium ") };
-    this.executablePath = null;
-    this.pingFails = 0;
-    this.chromePort = CURSOR_PORT;
-    browser.on("disconnected", () => this.onBrowserGone(browser));
-    browser.on("targetcreated", t => this.onTargetCreated(t).catch(e => log("targetcreated", e)));
-    // A webview that turns into Cursor's DevTools (at any point) is no tab of ours.
-    browser.on("targetchanged", t => {
-      if (t.type() !== "webview" || !isDevtoolsUrl(t.url())) return;
-      const tab = this.tabs.find(x => x.page && x.page.target() === t);
-      if (tab) {
-        log("dropping DevTools webview from tabs");
-        this.onTabClosed(tab).catch(() => {});
-      }
-    });
-    try {
-      // For Browser.* calls only; downloads stay Cursor's business.
-      this.browserCdp = await browser.target().createCDPSession();
-    } catch (e) {
-      log("cursor browser session", e.message);
-    }
-    log("connected to Cursor", version.Browser);
-    const webviews = async () => (await Promise.all(browser.targets().filter(t => t.type() === "webview" && !isDevtoolsUrl(t.url())).map(t => t.page().catch(() => null)))).filter(Boolean);
-    let pages = await webviews();
-    if (!pages.length) {
-      // No Browser Tab open yet: ask the editor (through the bridge) to open one.
-      const page = await this.openCursorTab(HOME_URL === START_URL ? "" : HOME_URL).catch(e => (log("open cursor tab", e.message), null));
-      pages = page ? [page] : await webviews();
-    }
-    if (!pages.length) {
-      this.setStatus("stopped", "Open a Browser Tab in Cursor");
-      throw new Error("No Browser Tab is open in Cursor. Open one (View: New Browser Tab, or the globe button in the editor title) and try again.");
-    }
-    for (const p of pages) await this.addTab(p).catch(e => log("adopt", e.message));
-    if (this.tabs[0]) await this.activate(this.tabs[0]);
-    this.setStatus("ok");
-    return this.active && this.active.page;
-  }
-
-  // Cursor mode: a new Browser Tab is opened by Cursor's own command, run by
-  // the extension. Resolves with its page once the webview target shows up.
-  openCursorTab(url, opts = {}) {
-    const last = this.clients.get(this.bridgeTarget());
-    const bridge = last && last.bridge && last.ws.readyState === 1 ? last : [...this.clients.values()].find(c => c.bridge && c.ws.readyState === 1);
-    if (!bridge || !this.browser) return Promise.reject(new Error("The Claude Browser extension in Cursor isn't connected"));
-    return new Promise((resolve, reject) => {
-      const done = page => {
-        clearTimeout(timer);
-        this.browser.off("targetcreated", onTarget);
-        page ? resolve(page) : reject(new Error("Cursor didn't open a Browser Tab"));
-      };
-      const onTarget = t => t.type() === "webview" && t.page().then(done, () => {});
-      const timer = setTimeout(() => done(null), 8000);
-      this.browser.on("targetcreated", onTarget);
-      bridge.ws.send(JSON.stringify({ t: "openCursorBrowser", url: url || undefined, background: !!opts.background }));
-    });
   }
 
   // ---------- staying alive ----------
   sessionSnapshot() {
-    const urls = this.tabs.map(t => t.failedUrl || t.nav.url).filter(u => u && !/^(about:|chrome-error:|chrome:)/.test(u));
-    return { urls, active: Math.max(0, this.tabs.indexOf(this.active)), sizes: this.sizes, uiPrefs: this.uiPrefs, multiScale: this.multiScaleMode, touchPanes: this.touchPanes };
+    const kept = this.tabs.filter(t => !t.owner);
+    const urls = kept.map(t => t.failedUrl || t.nav.url).filter(u => u && !/^(about:|chrome-error:|chrome:)/.test(u));
+    return { urls, active: Math.max(0, kept.indexOf(this.active)), sizes: this.sizes, uiPrefs: this.uiPrefs, multiScale: this.multiScaleMode, touchPanes: this.touchPanes };
   }
 
   readSession() {
@@ -952,13 +859,9 @@ class Engine {
     this.chromePort = null;
     this.tabs = [];
     this.active = null;
-    this.flushAcks();
-    this.broadcastTabs();
     if (expected || shuttingDown) return;
-    // Quitting the visible Chrome is a choice: start it again only when needed.
-    if (WINDOW_MODE) return this.setStatus("stopped", "Browser closed");
-    if (this.clients.size) this.recover("the browser process exited");
-    else this.setStatus("stopped", "Browser stopped");
+    // Quitting Chrome is a choice: start it again only when needed.
+    this.setStatus("");
   }
 
   // Kill whatever is left of Chrome and start again with the same tabs.
@@ -966,21 +869,23 @@ class Engine {
     if (this.recovering) return this.recovering;
     log("recovering:", reason);
     this.recovering = (async () => {
-      this.setStatus("restarting", `Restarting the browser (${reason})…`);
+      this.setStatus(`Restarting the browser (${reason})…`);
       if (!this.restore && this.tabs.length) this.restore = this.sessionSnapshot();
+      // The new window takes the place of the old one: in front only if that was.
+      const wasFront = await this.chromeIsFront().catch(() => false);
       const b = this.browser;
       this.expectedStop = true;
       this.browser = null;
       this.browserCdp = null;
       this.tabs = [];
       this.active = null;
-      this.flushAcks();
       if (b) b.disconnect().catch(() => {});
       this.killChrome();
       for (let attempt = 1; attempt <= 3; attempt++) {
         try {
+          this.wantFront = wasFront;
           await this.ensure();
-          if (this.clients.size) await this.startScreencast();
+          if (wasFront) await this.raiseWindow();
           log("recovered");
           return;
         } catch (e) {
@@ -989,7 +894,7 @@ class Engine {
           await sleep(800 * attempt);
         }
       }
-      this.setStatus("failed", "The browser could not be started. See ~/.claude-browser/engine.log");
+      this.setStatus("The browser could not be started. See ~/.claude-browser/engine.log", true);
     })().finally(() => {
       this.recovering = null;
     });
@@ -997,28 +902,52 @@ class Engine {
   }
 
   // Runs every few seconds: notices a Chrome (or a page) that stopped answering.
+  // A busy Chrome is not a dead one. Pages that load a lot (many frames, a dev
+  // server's hundreds of modules) send events faster than they can be read, and
+  // the answer to a ping waits in line behind them for many seconds. So a late
+  // answer counts against Chrome only if nothing else came from it meanwhile.
   async watchdog() {
-    // Cursor mode: Cursor's endpoint doesn't answer these pings the way Chrome
-    // does, and a Browser Tab hidden behind another editor stops answering page
-    // pings, so a "recovery" would just open new Cursor tabs. Cursor quitting
-    // shows up as a disconnect anyway.
-    if (CURSOR_MODE) return;
     if (!this.browser || this.launching || this.recovering) return;
     const cdp = this.browserCdp;
     if (!cdp) return;
+    const sent = Date.now();
+    const ping = cdp.send("Browser.getVersion");
+    ping.then(
+      () => {
+        const took = Date.now() - sent;
+        if (took > 4000) log(`browser busy: a ping took ${took}ms to be answered`);
+      },
+      () => {}
+    );
     try {
-      await withTimeout(cdp.send("Browser.getVersion"), 4000, "browser ping");
+      await withTimeout(ping, 4000, "browser ping");
       this.pingFails = 0;
     } catch (e) {
-      if (!this.browser || this.recovering) return;
+      if (!this.browser || this.recovering || this.browserCdp !== cdp) return;
+      const now = Date.now();
+      // Our own process was held up (the timer fired late): no verdict on Chrome.
+      const late = now - sent > 5500;
+      // Chrome said something in the last two seconds: alive, the answer is in line.
+      const talking = now - this.heardAt < 2000;
+      if (late || talking) {
+        this.pingFails = 0;
+        if (now - this.busyLogged > 60000) {
+          this.busyLogged = now;
+          log(late ? "browser ping: the engine itself was held up, not counting it" : "browser busy: ping unanswered after 4s while its events keep coming, not restarting");
+        }
+        return;
+      }
       if (++this.pingFails >= 2) {
         this.pingFails = 0;
         this.recover("it stopped responding");
       }
       return;
     }
+    // With answers that slow, a page's late answer says nothing about the page.
+    if (Date.now() - sent > 1000) return;
     const tab = this.active;
     if (!tab || !tab.cdp || tab.page.isClosed()) return;
+    const asked = Date.now();
     try {
       await withTimeout(tab.cdp.send("Runtime.evaluate", { expression: "1", returnByValue: true }), 5000, "page ping");
       tab.pingFails = 0;
@@ -1026,6 +955,7 @@ class Engine {
     } catch (e) {
       // Only silence counts: a navigation makes the call fail right away.
       if (!/timed out/.test(e.message) || tab !== this.active || !this.tabs.includes(tab)) return;
+      if (Date.now() - asked > 6500) return; // we were the slow one
       tab.pingFails = (tab.pingFails || 0) + 1;
       if (tab.pingFails >= 2 && !tab.hung) this.setHung(tab, true);
     }
@@ -1034,39 +964,20 @@ class Engine {
   setHung(tab, on) {
     tab.hung = on;
     if (on) log("page not responding:", tab.nav.url);
-    if (tab === this.active) this.broadcast({ t: "hung", on });
   }
 
-  // A page stuck in a loop cannot be reloaded; replace its tab instead.
-  // Reload a tab. In Cursor mode CDP's Page.reload makes Cursor tear down and
-  // rebuild the whole Browser Tab view (a new target); a reload started inside
-  // the page keeps the same view.
   reloadTab(tab, ignoreCache = false) {
     if (!tab || !tab.cdp) return Promise.resolve();
-    if (CURSOR_MODE) return tab.cdp.send("Runtime.evaluate", { expression: "location.reload()" }).then(() => {}, () => {});
     return tab.cdp.send("Page.reload", { ignoreCache }).then(() => {}, () => {});
   }
 
-  // Cursor mode: resolves once a webview tab is active again (after Cursor
-  // rebuilt the view), or after a few seconds.
-  waitCursorReplacement(ms = 5000) {
-    if (this.active) return Promise.resolve(this.active);
-    if (!this.cursorWait) {
-      this.cursorWait = (async () => {
-        for (let t = 0; t < ms && !this.active; t += 100) await sleep(100);
-        this.cursorWait = null;
-        if (!this.active) this.broadcastTabs();
-        return this.active;
-      })();
-    }
-    return this.cursorWait;
-  }
-
+  // A page stuck in a loop cannot be reloaded; replace its tab instead.
   async replaceTab(tab) {
     if (!tab || !this.tabs.includes(tab)) return;
     const url = tab.failedUrl || tab.nav.url;
     const idx = this.tabs.indexOf(tab);
-    const fresh = await this.newTab(null);
+    const owner = tab.owner && this.sessions.get(tab.owner);
+    const fresh = owner ? await this.ownTab(owner, "") : await this.newTab(null);
     if (this.browserCdp && tab.id) await withTimeout(this.browserCdp.send("Target.closeTarget", { targetId: tab.id }), 4000, "close tab").catch(() => {});
     else tab.page.close().catch(() => {});
     // Don't wait for a hung renderer to confirm it is gone.
@@ -1077,14 +988,8 @@ class Engine {
       this.tabs.splice(from, 1);
       this.tabs.splice(Math.min(idx, this.tabs.length), 0, fresh);
     }
-    this.broadcast({ t: "hung", on: false });
-    this.broadcastTabs();
+    this.saveSession();
     if (url && !/^about:/.test(url)) fresh.page.goto(url, { waitUntil: "domcontentloaded", timeout: 30000 }).catch(e => this.toast(e.message.split("\n")[0]));
-  }
-
-  flushAcks() {
-    for (const p of this.pendingAcks.values()) p();
-    this.pendingAcks.clear();
   }
 
   // macOS gives a child process the camera/mic permissions of whatever app
@@ -1105,11 +1010,14 @@ class Engine {
     }
     execFileSync("/usr/bin/open", [
       "-n",
-      ...(WINDOW_MODE ? [] : ["-g"]),
+      // -g: Chrome must not come to the front by itself. It also starts
+      // without a window (the first one would activate the app); launch()
+      // opens it with openPage(), which doesn't.
+      "-g",
       "-a",
       appPath,
       "--args",
-      ...(WINDOW_MODE ? [] : ["--headless=new"]),
+      "--no-startup-window",
       `--user-data-dir=${PROFILE}`,
       "--remote-debugging-port=0",
       // Same as puppeteer's defaults, so saved logins and timers behave as before.
@@ -1119,116 +1027,50 @@ class Engine {
       "--disable-backgrounding-occluded-windows",
       "--disable-renderer-backgrounding",
       ...args,
-      "about:blank",
     ]);
     for (let i = 0; i < 150 && !fs.existsSync(portFile); i++) await sleep(100);
     if (!fs.existsSync(portFile)) throw new Error("Chrome did not report a DevTools port");
     const [port, wsPath] = fs.readFileSync(portFile, "utf8").trim().split("\n");
     log("chrome started via LaunchServices on port", port);
-    return puppeteer.connect({ browserWSEndpoint: `ws://127.0.0.1:${port}${wsPath}`, defaultViewport: null, protocolTimeout: 60000 });
+    return puppeteer.connect({ browserWSEndpoint: `ws://127.0.0.1:${port}${wsPath}`, defaultViewport: null, protocolTimeout: PROTOCOL_TIMEOUT });
   }
 
   // ---------- tabs ----------
   async addTab(page, opts = {}) {
-    const existing = this.tabs.find(t => t.page === page) || this.mirrors.find(t => t.page === page);
+    const existing = this.tabs.find(t => t.page === page);
     if (existing) return existing;
-    if (CURSOR_MODE) log("adopting webview", page.url().slice(0, 80));
-    const tab = { id: null, page, cdp: null, nav: blankNav(), lastFrame: null, pageScale: 1, mainFrameId: null, screencasting: false, pendingChooser: null, viewportKey: "", failedUrl: null, picking: false, hung: false, errors: 0, mobile: false, mirror: opts.mirror || null };
-    if (tab.mirror) this.mirrors.push(tab);
-    else this.tabs.push(tab);
+    const tab = { id: null, page, cdp: null, nav: blankNav(), mainFrameId: null, pendingChooser: null, viewportKey: "", failedUrl: null, picking: false, hung: false, errors: 0, mobile: false };
+    // A Claude session's own tab: known before its first events arrive (see onShown).
+    if (opts.owner) tab.owner = opts.owner;
+    this.tabs.push(tab);
     const isActive = () => this.active === tab;
-    const isShown = () => this.isShown(tab);
 
-    const ua = (await this.browser.userAgent()).replace("HeadlessChrome", "Chrome");
-    await page.setUserAgent(ua).catch(() => {});
     await page.exposeFunction("__cbEmit", json => this.onPageEmit(tab, json)).catch(() => {});
-    if (WINDOW_MODE) {
-      const flags = `window.__cbWindowMode = true;${CURSOR_MODE ? " window.__cbCursorMode = true;" : ""}`;
-      await page.evaluateOnNewDocument(flags).catch(() => {});
-      await page.evaluate(flags).catch(() => {});
-    }
     await page.evaluateOnNewDocument(INPAGE).catch(() => {});
     await page.evaluate(INPAGE).catch(() => {});
-    if (WINDOW_MODE) {
-      await page.evaluateOnNewDocument(UI_SCRIPT).catch(() => {});
-      await page.evaluate(UI_SCRIPT).catch(() => {});
-    }
+    await page.evaluateOnNewDocument(UI_SCRIPT).catch(() => {});
+    await page.evaluate(UI_SCRIPT).catch(() => {});
 
     const cdp = await page.createCDPSession();
     tab.cdp = cdp;
+    cdp.on("*", this.heard);
+    // Puppeteer counts the requests in flight for its waitForNetworkIdle by
+    // checking every network event against every request not answered yet.
+    // A dev server's page has hundreds of those at once, a few such pages
+    // loading together thousands, and the engine then falls half a minute
+    // behind Chrome. We count them ourselves (networkIdle), so drop its counter:
+    // it hangs off the only listener for the page's "request" event.
+    page.off("request");
     try {
       tab.id = (await cdp.send("Target.getTargetInfo")).targetInfo.targetId;
     } catch {}
     this.watchDownloads(tab);
     await cdp.send("Page.enable").catch(() => {});
     this.watchNetwork(tab);
-    // Pages behave as focused (carets, :focus, timers) whichever window is in front.
-    // (Not in window mode: there the real focus and tab visibility matter.)
-    if (!WINDOW_MODE) await cdp.send("Emulation.setFocusEmulationEnabled", { enabled: true }).catch(() => {});
-    // A visible window opens the real file dialog itself.
-    if (!WINDOW_MODE) await cdp.send("Page.setInterceptFileChooserDialog", { enabled: true }).catch(e => log("file chooser intercept", e.message));
-    cdp.on("Page.screencastFrame", ({ data, sessionId, metadata }) => {
-      const ack = () => cdp.send("Page.screencastFrameAck", { sessionId }).catch(() => {});
-      const image = Buffer.from(data, "base64");
-      // Zoomed-out pages (mobile emulation without a meta viewport) render
-      // smaller than layout px; viewer coords must be divided by this.
-      tab.pageScale = (metadata && metadata.pageScaleFactor) || 1;
-      // Side-by-side panes render below the browser's start scale, where
-      // Chrome reports frame sizes wrongly: stamp the size we know instead.
-      if (this.multi) metadata = { ...metadata, ...this.paneCssSize(tab) };
-      // Taking a still makes Chrome emit one more stream frame of the same
-      // picture. Showing it would swap the crisp still for a lossy copy, so
-      // drop a frame that is byte-identical to the last one streamed.
-      const echo = tab.lastFrame && tab.lastFrame.still && tab.lastStreamImage && image.equals(tab.lastStreamImage);
-      tab.lastStreamImage = image;
-      if (echo) return ack();
-      // Side-by-side panes render below the start scale, where that extra
-      // frame often comes at full size instead (not byte-identical). Drop what
-      // arrives right after a still, then confirm with one more still so a
-      // real change in that window is not lost.
-      if (this.multi && tab.lastFrame && tab.lastFrame.still && Date.now() - (tab.sharpDoneAt || 0) < 150) {
-        if (!tab.verifyTimer && !tab.verified) {
-          tab.verifyTimer = setTimeout(() => {
-            tab.verifyTimer = null;
-            tab.verified = true;
-            this.sendSharp(tab).catch(() => {});
-          }, 250);
-        }
-        return ack();
-      }
-      tab.verified = false;
-      const seq = ++this.frameSeq;
-      const buf = this.packFrame(seq, metadata, image, 0, this.paneIndex(tab));
-      tab.lastFrame = { buf, metadata, at: Date.now() };
-      if (!isShown() || !this.clients.size) return ack();
-      if (!tab.mirror) this.checkFrameSize(tab, metadata);
-      let sent = 0;
-      for (const c of this.clients.values()) {
-        if (c.ws.readyState === 1 && c.ws.bufferedAmount < 4 * 1024 * 1024) {
-          c.ws.send(buf, { binary: true });
-          sent++;
-        }
-      }
-      if (!sent) return ack();
-      // Chrome only renders the next frame once this one is acknowledged, so
-      // acknowledging when a viewer has drawn it keeps the stream exactly as
-      // fast as the viewer, with no queue of stale frames in between.
-      let done = false;
-      const once = () => {
-        if (done) return;
-        done = true;
-        clearTimeout(timer);
-        this.pendingAcks.delete(seq);
-        ack();
-      };
-      const timer = setTimeout(once, 250);
-      this.pendingAcks.set(seq, once);
-      this.scheduleSharp(tab);
-    });
     cdp.on("Page.fileChooserOpened", ev => this.onFileChooser(tab, ev));
-    // Window mode side-by-side: the tab's own document is replaced by the
+    // Side-by-side view: the tab's own document is replaced by the
     // side-by-side page (only while it is on; see setMultiWindow).
-    if (WINDOW_MODE) cdp.on("Fetch.requestPaused", ev => this.onDocRequest(tab, ev));
+    cdp.on("Fetch.requestPaused", ev => this.onDocRequest(tab, ev));
     try {
       tab.mainFrameId = (await cdp.send("Page.getFrameTree")).frameTree.frame.id;
     } catch {}
@@ -1248,19 +1090,12 @@ class Engine {
       tab.failedUrl = frame.unreachableUrl || null;
       tab.errorList = [];
       tab.navNetSeq = this.netSeq;
-      // A page loaded from scratch starts from the session as it is now.
-      if (this.multi && !WINDOW_MODE && this.isShown(tab)) this.sessionPrint(tab).then(p => (tab.sessionPrint = p), () => {});
-      this.onPaneNav(tab, frame.unreachableUrl || frame.url, false);
       if (tab.errors) {
         tab.errors = 0;
-        if (isActive()) this.broadcast({ t: "errors", count: 0 });
         if (isActive()) this.pushUiSoon();
       }
     });
     if (this.colorScheme) await cdp.send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: this.colorScheme }] }).catch(() => {});
-    cdp.on("Page.navigatedWithinDocument", ({ frameId, url }) => {
-      if (frameId === tab.mainFrameId) this.onPaneNav(tab, url, true);
-    });
     cdp.on("Page.frameStartedLoading", ({ frameId }) => {
       if (frameId === tab.mainFrameId) this.setNav(tab, { loading: true });
     });
@@ -1274,7 +1109,7 @@ class Engine {
     page.on("framenavigated", f => {
       if (f !== page.mainFrame()) return;
       this.refreshNav(tab);
-      if (!this.busyTools && !tab.mirror) this.noteDev(tab, { kind: "load", files: [] });
+      if (!this.busyTools) this.noteDev(tab, { kind: "load", files: [] });
     });
     page.on("load", () => this.refreshNav(tab));
     page.on("console", msg => {
@@ -1322,49 +1157,28 @@ class Engine {
       } catch {}
     });
     page.on("close", () => this.onTabClosed(tab).catch(e => log("tab close", e)));
-    // Cursor mode: a webview that turns out to be DevTools stops being a tab.
-    if (CURSOR_MODE) page.on("framenavigated", f => f === page.mainFrame() && isDevtoolsUrl(f.url()) && this.onTabClosed(tab).catch(() => {}));
 
     this.refreshNav(tab);
-    this.broadcastTabs();
+    this.saveSession();
     return tab;
   }
 
-  async activate(tab) {
+  // opts.user: the user asked for this tab (it may be raised in the window).
+  async activate(tab, opts = {}) {
     if (!tab || !this.tabs.includes(tab)) return;
     const prev = this.active;
     if (prev && prev !== tab && prev.sweep) await this.stopSweep(prev);
-    if (prev && prev !== tab && prev.screencasting) {
-      prev.screencasting = false;
-      await prev.cdp.send("Page.stopScreencast").catch(() => {});
-    }
     if (prev && prev !== tab && prev.picking) {
       prev.picking = false;
       prev.page.evaluate(() => window.__cb && window.__cb.isPicking() && window.__cb.setPick(false)).catch(() => {});
-      this.broadcast({ t: "pickState", on: false });
     }
     this.active = tab;
-    this.flushAcks();
-    await withTimeout(tab.page.bringToFront(), 5000, "bringToFront").catch(() => {});
-    tab.viewportKey = null; // re-apply: the panel may have changed size meanwhile
+    if (tab.owner) this.adoptShared(tab);
+    await this.showTab(tab, prev, opts);
+    tab.viewportKey = null; // each tab keeps its own emulation: apply the size to this one
     await this.applyViewport();
-    if (this.clients.size) await this.startScreencast();
-    // Show the cached frame only if it already has the right size; a stale,
-    // smaller one would sit there until the page repaints.
-    if (tab.lastFrame && this.frameFits(tab.lastFrame.metadata)) for (const c of this.clients.values()) if (c.ws.readyState === 1) c.ws.send(tab.lastFrame.buf, { binary: true });
-    this.kickFrame(tab);
-    this.broadcast({ t: "devtools", path: this.devtoolsPath() });
-    this.broadcast({ t: "nav", ...tab.nav, start: isStartUrl(tab.nav.url) });
-    this.broadcast({ t: "media", ...(tab.media || { camera: false, mic: false }) });
-    this.broadcast({ t: "errors", count: tab.errors });
-    this.broadcast({ t: "hung", on: !!tab.hung });
-    for (const [id, p] of this.permPending) if (p.tab === tab) this.broadcast({ t: "permission", id, origin: p.origin, kinds: ["camera", "microphone"] });
-    this.broadcastTabs();
-    if (WINDOW_MODE) this.pushUi(tab);
-    else if (this.multi) {
-      this.setSync();
-      this.onPaneNav(tab, tab.failedUrl || tab.nav.url, false);
-    }
+    this.saveSession();
+    this.pushUi(tab);
   }
 
   async newTab(url, opts = {}) {
@@ -1372,30 +1186,21 @@ class Engine {
       await this.ensure();
       if (!url) return this.active;
     }
-    if (CURSOR_MODE) {
-      // Target.createTarget would open a bare Electron window: let Cursor open the tab.
-      const page = await this.openCursorTab(url && normalizeUrl(url), opts);
-      const tab = await this.addTab(page);
-      if (!opts.background) await this.activate(tab);
-      return tab;
-    }
     this.creatingTab = true;
     let page;
     try {
-      page = await this.browser.newPage();
+      page = await this.openPage();
     } finally {
       this.creatingTab = false;
     }
     const tab = await this.addTab(page);
-    if (!opts.background) await this.activate(tab);
+    if (!opts.background) await this.activate(tab, opts);
     if (url) await page.goto(normalizeUrl(url), { waitUntil: "domcontentloaded", timeout: 30000 }).catch(e => this.toast(e.message.split("\n")[0]));
     return tab;
   }
 
   async closeTab(tab) {
     if (!tab) return;
-    // Closing the target would leave a dead editor tab in Cursor.
-    if (CURSOR_MODE) return this.toast("Close Browser Tabs in Cursor itself");
     if (this.tabs.length === 1) {
       // Never leave zero tabs: show the start page in the last one instead.
       await tab.page.goto(START_URL).catch(() => {});
@@ -1405,93 +1210,470 @@ class Engine {
   }
 
   async onTabClosed(tab) {
-    if (WINDOW_MODE && this.multi && this.multi.tab === tab) {
-      this.multi = null;
-      this.broadcast(this.multiState());
-    }
-    const mi = this.mirrors.indexOf(tab);
-    if (mi !== -1) this.mirrors.splice(mi, 1);
-    // A device window closed by hand: the others stay; fewer than two ends the view.
-    if (tab.mirror && !tab.closingByUs && this.multi) {
-      const keys = this.multi.keys.filter(k => k !== tab.mirror.key);
-      if (keys.length < 2) this.setMulti(null).catch(e => log("multi off", e.message));
-      else {
-        this.multi.keys = keys;
-        this.broadcast(this.multiState());
-      }
-    }
+    if (this.multi && this.multi.tab === tab) this.multi = null;
     const idx = this.tabs.indexOf(tab);
     if (idx === -1) return;
     this.tabs.splice(idx, 1);
+    if (tab.owner) {
+      // A session's own tab: it goes on in another of its tabs, if it has one.
+      const s = this.sessions.get(tab.owner);
+      const rest = this.tabs.filter(t => t.owner === tab.owner);
+      if (s && s.tab === tab) {
+        s.tab = rest[rest.length - 1] || null;
+        s.lost = !s.tab;
+      }
+    }
     if (this.active === tab) {
       this.active = null;
-      const next = this.tabs[Math.min(idx, this.tabs.length - 1)];
+      // Chrome shows a neighbour of a closed tab by itself; that one.
+      // Never a tab a Claude session has to itself.
+      const free = this.tabs.filter(t => !t.owner);
+      const seen = await this.visibleTab();
+      const next = (seen && !seen.owner ? seen : null) || free[Math.min(idx, free.length - 1)];
       if (next) await this.activate(next);
-      // Cursor rebuilds a Browser Tab's view on reload (old target gone, a new
-      // one about a second later): wait for it instead of opening another tab.
-      else if (CURSOR_MODE) this.waitCursorReplacement();
       else if (this.browser && this.browser.connected) await this.newTab(null);
     }
-    this.broadcastTabs();
+    this.saveSession();
   }
 
   async onTargetCreated(target) {
-    if (target.type() !== (CURSOR_MODE ? "webview" : "page") || this.creatingTab) return;
-    if (CURSOR_MODE) {
-      // A new webview starts blank; DevTools shows its devtools:// URL a moment later.
-      for (let i = 0; i < 15 && (!target.url() || target.url() === "about:blank"); i++) await sleep(100);
-      if (isDevtoolsUrl(target.url())) return;
-    }
+    if (target.type() !== "page" || this.creatingTab) return;
     const page = await target.page();
     if (!page || this.tabs.some(t => t.page === page)) return;
     // Popups / target=_blank / window.open (opened by one of our tabs) become
-    // new foreground tabs. Anything else was opened by Chrome itself or sent
-    // to it by macOS (a link clicked in another app, ⌘, from the app menu,
-    // a Dock "reopen"): the headless instance shares Chrome's bundle id, so
-    // LaunchServices can route those here. Hand them to the user's Chrome.
+    // new foreground tabs. Anything else the user opened in the window.
     const opener = target.opener();
-    const fromUs = opener && [...this.tabs, ...this.mirrors].some(t => t.page && t.page.target() === opener);
-    if (!fromUs && !WINDOW_MODE) {
-      await this.forwardForeignTab(target, page);
-      return;
+    const fromUs = opener && this.tabs.some(t => t.page && t.page.target() === opener);
+    // A popup that one of Claude's clicks opened brings Chrome to the front
+    // with it: hand the screen back to the app the user was in.
+    if (fromUs && this.guard) {
+      this.guard.popup = true;
+      this.giveBack(this.guard);
     }
-    const tab = await this.addTab(page);
+    const from = fromUs ? this.tabs.find(t => t.page && t.page.target() === opener) : null;
+    const owner = from && from.owner ? this.sessions.get(from.owner) : null;
+    const tab = await this.addTab(page, owner ? { owner: owner.id } : {});
+    if (owner) {
+      // Opened from a Claude session's own tab: that session's next tab, not the shared one.
+      tab.owner = owner.id;
+      await this.setFocusEmu(tab, true);
+      owner.tab = tab;
+      this.pushAway();
+    }
     // A tab the user opened in the window becomes active when it is shown.
-    // Cursor mode: with no active tab (the view was just rebuilt), this is it.
-    if (fromUs || (CURSOR_MODE && !this.active)) await this.activate(tab);
+    else if (fromUs) await this.activate(tab);
+    if (fromUs && this.guard) this.giveBack(this.guard);
   }
 
-  noteInput(what) {
-    this.recentInput.push({ at: Date.now(), what });
-    if (this.recentInput.length > 8) this.recentInput.shift();
-  }
-
-  async forwardForeignTab(target, page) {
-    const now = Date.now();
-    const recent = this.recentInput.filter(r => now - r.at < 10000).map(r => `${r.what} (${now - r.at}ms ago)`);
-    log("foreign tab opened while on", this.nav && this.nav.url, "| recent input:", recent.join("; ") || "none");
-    let url = target.url();
-    // The URL may only arrive with the first navigation.
-    for (let i = 0; i < 20 && (!url || url === "about:blank"); i++) {
-      await sleep(100);
-      url = target.url();
-    }
-    log("foreign tab", url || "(blank)");
-    await page.close().catch(() => {});
-    if (!url || /^(about:blank|chrome:\/\/(new-tab-page|newtab)\/?$|chrome-search:)/.test(url)) return;
-    // chrome:// pages opened by this instance are about this instance: drop them.
-    if (!/^(https?|file):/i.test(url)) return;
-    // Only an installed Chrome can be mistaken for the user's: our own build
-    // has its own bundle id and never receives these.
-    if (!this.browserInfo || this.browserInfo.kind !== "system" || !this.executablePath) return;
+  // ---------- never take the screen from the user ----------
+  // Chrome's own app id for lsappinfo ("" when it can't be told: not macOS).
+  async chromeAsn() {
+    if (process.platform !== "darwin") return "";
+    if (this.chromeAsnValue) return this.chromeAsnValue;
+    if (!this.browserCdp) return "";
     try {
-      // Launching the binary with the default profile passes the URL to the
-      // user's running Chrome (process singleton) instead of this instance.
-      const { spawn } = require("child_process");
-      spawn(this.executablePath, [url], { detached: true, stdio: "ignore" }).unref();
-    } catch (e) {
-      log("forward tab", e.message);
+      const { processInfo } = await withTimeout(this.browserCdp.send("SystemInfo.getProcessInfo"), 3000, "process info");
+      const b = (processInfo || []).find(p => p.type === "browser");
+      this.chromeAsnValue = b ? asnOf(await lsappinfo(["find", `pid=${b.id}`])) : "";
+    } catch {}
+    return this.chromeAsnValue || "";
+  }
+
+  // The app in front: { asn, chrome: it is our Chrome }, or null when unknown.
+  async frontApp() {
+    const mine = await this.chromeAsn();
+    if (!mine) return null;
+    const asn = asnOf(await lsappinfo(["front"]));
+    return asn ? { asn, chrome: asn === mine } : null;
+  }
+
+  async chromeIsFront() {
+    const f = await this.frontApp();
+    return !!(f && f.chrome);
+  }
+
+  // Focus emulation: the page behaves as visible and focused (rendering,
+  // timers, carets, focus events) whatever its window shows.
+  async setFocusEmu(tab, on) {
+    if (!tab || !tab.cdp || !!tab.emu === !!on) return;
+    tab.emu = !!on;
+    await tab.cdp.send("Emulation.setFocusEmulationEnabled", { enabled: !!on }).catch(() => {});
+  }
+
+  // Whether the tab is the one its window shows (only true to life without focus emulation).
+  pageVisible(tab) {
+    if (!tab || !tab.page || tab.page.isClosed()) return Promise.resolve(false);
+    return withTimeout(tab.page.evaluate(() => document.visibilityState === "visible"), 2000, "visibility").catch(() => false);
+  }
+
+  async visibleTab() {
+    for (let i = 0; i < 3; i++) {
+      const seen = await Promise.all(this.tabs.map(t => (t.emu ? false : this.pageVisible(t))));
+      const at = seen.indexOf(true);
+      if (at !== -1) return this.tabs[at];
+      await sleep(120);
     }
+    return null;
+  }
+
+  // Makes `tab` the one the tools act on. Shown in its window already: nothing
+  // to do. Hidden: raised when the user asked for it or Chrome is the app in
+  // front anyway; otherwise it stays a background tab that runs as if in view
+  // (tab.bg), and the tab in view says so (see uiState: away).
+  async showTab(tab, prev, opts = {}) {
+    if (prev && prev !== tab) {
+      // Claude moved on: what the tab left behind still sends is not the user (see onShown).
+      prev.leftAt = opts.user ? 0 : Date.now();
+      prev.bg = false;
+      await this.setFocusEmu(prev, false);
+    }
+    if (!tab.bg || opts.user) {
+      tab.bg = false;
+      await this.setFocusEmu(tab, false);
+      if (!(await this.pageVisible(tab))) {
+        if (opts.user || (await this.chromeIsFront())) {
+          log("raising tab", opts.user ? "(the user asked)" : "(Chrome is in front)", (tab.nav.url || "").slice(0, 80));
+          await withTimeout(tab.page.bringToFront(), 5000, "bringToFront").catch(() => {});
+        } else {
+          tab.bg = true;
+          await this.setFocusEmu(tab, true);
+        }
+      }
+    }
+    this.pushAway();
+  }
+
+  // Claude's background tab comes in view (the user asked: the notice's Show button).
+  async reveal() {
+    const a = this.active;
+    if (!a) return;
+    a.bg = false;
+    await this.setFocusEmu(a, false);
+    log("raising Claude's tab (the user asked)");
+    await withTimeout(a.page.bringToFront(), 5000, "bringToFront").catch(() => {});
+    this.pushAway();
+  }
+
+  // Keeps the "Claude is working in another tab" notice of every tab current.
+  pushAway() {
+    for (const t of this.tabs) {
+      const want = this.awayFor(t) + "|" + this.ownedFor(t);
+      if ((t.awayShown || "") === want) continue;
+      t.awayShown = want;
+      this.pushUi(t);
+    }
+  }
+
+  awayFor(tab) {
+    const a = this.active;
+    if (!a || !a.bg || tab === a || tab.owner) return "";
+    return isStartUrl(a.nav.url) ? "New Tab" : a.nav.title || a.nav.url || "another tab";
+  }
+
+  // The tab Claude works in got hidden (window minimized, the app hidden,
+  // another Space): keep it running as if it were in view.
+  onHidden(tab) {
+    if (tab !== this.active) return;
+    setTimeout(() => {
+      (async () => {
+        if (tab !== this.active || tab.emu || !this.tabs.includes(tab)) return;
+        if (await this.pageVisible(tab)) return;
+        await this.setFocusEmu(tab, true);
+      })().catch(() => {});
+    }, 500);
+  }
+
+  // A tab says it is in view (switched to, its window focused, or loaded while
+  // shown): the tab the user looks at is the one Claude acts on. Not while
+  // Claude has a background tab of its own: that one stays Claude's until the
+  // user picks "Work here" (or an element) in another tab, or Claude moves on.
+  async onShown(tab) {
+    if (!this.tabs.includes(tab) || tab === this.active) return;
+    if (tab.owner) return; // a session's own tab: looking at it doesn't make it the shared one
+    if (this.active && this.active.bg) return;
+    // Sent while this tab was still Claude's (its events arrive late), not by the user.
+    if (tab.leftAt && Date.now() - tab.leftAt < 1200) return;
+    if (!(await this.pageVisible(tab)) || !this.tabs.includes(tab) || tab === this.active) return;
+    await this.activate(tab, { user: true });
+  }
+
+  // Before a tool runs: remember the app the user is in, to give the screen
+  // back should Chrome come to the front by itself (see onTargetCreated).
+  async toolGuard(name) {
+    if (!GUARDED_TOOLS.has(name) || !this.browser || !this.browser.connected) return null;
+    const f = await this.frontApp();
+    if (!f || f.chrome) return null;
+    return { asn: f.asn, bundle: lsappinfo(["info", "-only", "bundlepath", f.asn]).then(out => (/"LSBundlePath"="([^"]+)"/.exec(out) || [])[1] || "") };
+  }
+
+  // Chrome put itself in front while the user was in another app (it does for
+  // a popup): that app comes back. Checked a few times: Chrome's activation
+  // can land a moment after the tab shows up.
+  giveBack(guard) {
+    const check = async () => {
+      if (guard.done) return;
+      const f = await this.frontApp();
+      if (!f || !f.chrome || guard.done) return;
+      guard.done = true;
+      const bundle = await guard.bundle;
+      if (!bundle) return;
+      log("Chrome came to the front on its own: back to", path.basename(bundle));
+      execFile("/usr/bin/open", ["-a", bundle], { timeout: 4000 }, () => {});
+    };
+    for (const ms of [0, 150, 400, 900]) setTimeout(() => check().catch(() => {}), ms);
+  }
+
+  // A new tab (or the first window) that doesn't bring Chrome to the front,
+  // which browser.newPage() does.
+  async openPage() {
+    if (!this.browserCdp) {
+      this.browserCdp = await this.browser.target().createCDPSession();
+      this.browserCdp.on("*", this.heard);
+    }
+    const known = new Set(this.browser.targets());
+    const hasWindow = [...known].some(t => t.type() === "page");
+    await this.browserCdp.send("Target.createTarget", { url: "about:blank", background: true, ...(hasWindow ? {} : { newWindow: true }) });
+    const target = await this.browser.waitForTarget(t => t.type() === "page" && !known.has(t), { timeout: 8000 });
+    const page = await target.page();
+    if (!page) throw new Error("could not open a tab");
+    return page;
+  }
+
+  // ---------- several Claude sessions at once ----------
+  // Each Claude session (one MCP server process) says who it is with every
+  // tool call. The first one works in the shared tab, as a single session
+  // always did. While it does, any other session gets a tab of its own: a
+  // background tab of the same window that runs as if it were in view, so two
+  // agents never click, type or navigate in each other's page.
+  session(id) {
+    if (!id) return null;
+    let s = this.sessions.get(id);
+    if (!s) {
+      s = { id, n: ++this.sessionSeq, tab: null, at: 0, url: "" };
+      this.sessions.set(id, s);
+    }
+    return s;
+  }
+
+  // The session of the tool call that is running (null outside one).
+  ctxSession() {
+    const c = toolCtx.getStore();
+    return c && c.live ? c.s : null;
+  }
+
+  holdShared(s) {
+    this.sharedBy = { id: s.id, at: Date.now() };
+  }
+
+  // Another session is working in the shared tab (it used it a moment ago).
+  sharedBusyFor(s) {
+    const h = this.sharedBy;
+    return !!(h && h.id !== s.id && this.sessions.has(h.id) && Date.now() - h.at < SHARED_HOLD_MS);
+  }
+
+  // Before a session's tool call: decide which tab it acts on. Returns a note
+  // for the agent when it was just given a tab of its own.
+  async sessionEnter(s, name, args) {
+    s.at = Date.now();
+    if (name === "restart") return "";
+    if (this.recovering) await this.recovering;
+    const had = !!s.tab || !!s.lost;
+    if (s.tab && (!this.tabs.includes(s.tab) || s.tab.owner !== s.id)) s.tab = null;
+    // Its own tab is gone (closed, or the browser restarted): remembered until it has a tab again.
+    s.lost = had && !s.tab;
+    if (s.tab || TABLESS_TOOLS.has(name)) return "";
+    // A pick names its own tab: the user pointed there.
+    if (args && args.pick != null && (name === "verify" || name === "inspect")) return "";
+    if (!this.sharedBusyFor(s)) {
+      s.lost = false;
+      this.holdShared(s);
+      return "";
+    }
+    await this.ensure();
+    const shared = this.active;
+    const here = shared && !isStartUrl(shared.nav.url) ? shared.failedUrl || shared.nav.url : "";
+    // Where it was (it worked in the shared tab before), else the page the user has open.
+    const url = name === "navigate" && args && args.url ? "" : s.url || here;
+    const moved = !!s.url && url === s.url;
+    const lost = s.lost;
+    s.lost = false;
+    await this.ownTab(s, url);
+    const fresh = "a fresh load: form input, scroll position and in-page state start over";
+    return `[${lost ? `This session's own tab is gone (it was closed, or the browser restarted), so it has a new tab of its own${url ? `, opened at ${url} (${fresh})` : ""}` : moved ? `While this session was quiet, another Claude session started working in the browser's shared tab. This session's page was reopened in a tab of its own (${fresh})` : `Another Claude session is working in the browser's shared tab, so this session now has a tab of its own${url ? `, opened at ${url}` : ""}`}. Every browser_* tool of this session acts on that tab. It is a background tab of the user's browser window that runs as if it were in view: nothing here disturbs the user or the other session. Stay in your own tabs (browser_tabs lists them and shows which are in use by others).]`;
+  }
+
+  sessionLeave(s) {
+    s.at = Date.now();
+    if (!s.tab && this.sharedBy && this.sharedBy.id === s.id) this.sharedBy.at = s.at;
+    const t = s.tab && this.tabs.includes(s.tab) ? s.tab : !s.tab && this.sharedBy && this.sharedBy.id === s.id ? this.active : null;
+    const url = t ? t.failedUrl || t.nav.url : "";
+    if (url && !isStartUrl(url) && !/^(about:|chrome)/.test(url)) s.url = url;
+  }
+
+  // A new background tab that belongs to one session.
+  async ownTab(s, url) {
+    this.creatingTab = true;
+    let page;
+    try {
+      page = await this.openPage();
+    } finally {
+      this.creatingTab = false;
+    }
+    const tab = await this.addTab(page, { owner: s.id });
+    tab.owner = s.id;
+    await this.setFocusEmu(tab, true);
+    s.tab = tab;
+    log(`Claude session ${s.n} works in its own tab`, url ? `(${url.slice(0, 80)})` : "");
+    if (url && !/^about:/.test(url)) await page.goto(normalizeUrl(url), { waitUntil: "domcontentloaded", timeout: 30000 }).catch(e => log("own tab", e.message.split("\n")[0]));
+    this.saveSession();
+    this.pushAway();
+    return tab;
+  }
+
+  // The user took a session's own tab as the shared one (a toolbar action in
+  // it): that session works in the shared tab from here on.
+  adoptShared(tab) {
+    const s = this.sessions.get(tab.owner);
+    tab.owner = null;
+    tab.ownVp = null;
+    if (!s) return;
+    if (s.tab === tab) s.tab = null;
+    this.holdShared(s);
+  }
+
+  sessionsNote() {
+    const s = this.ctxSession();
+    const live = [...this.sessions.values()].filter(x => Date.now() - x.at < SHARED_HOLD_MS || this.tabs.some(t => t.owner === x.id));
+    if (!s || live.length < 2) return "";
+    const mine = s.tab && this.tabs.includes(s.tab) ? `in its own tab [${this.tabs.indexOf(s.tab)}]` : this.sharedBusyFor(s) ? "without a tab yet (the shared tab is in use by another session)" : "in the shared tab";
+    return `\nClaude sessions using the browser: ${live.length}. This one works ${mine}.`;
+  }
+
+  ownedFor(tab) {
+    const s = tab && tab.owner ? this.sessions.get(tab.owner) : null;
+    return s ? `Claude chat ${s.n}` : "";
+  }
+
+  // Whether the running tool call may read from this tab (not another session's).
+  mayUse(tab) {
+    const s = this.ctxSession();
+    return !tab || !tab.owner || (!!s && tab.owner === s.id);
+  }
+
+  // Console entries the running tool call should see: a session with a tab of
+  // its own gets that tab's; the others get everything but such tabs.
+  myLogs() {
+    const s = this.ctxSession();
+    if (!s) return this.logs;
+    return this.logs.filter(l => (s.tab ? l.owner === s.id : !l.owner || l.owner === s.id));
+  }
+
+  // The device size of a session's own tab (the shared tab's is the engine's).
+  async setOwnViewport(tab, vp) {
+    if (!tab || !tab.cdp) return;
+    tab.ownVp = vp || null;
+    tab.viewportKey = "own";
+    if (vp) await tab.cdp.send("Emulation.setDeviceMetricsOverride", { width: vp.width, height: vp.height, deviceScaleFactor: 0, mobile: !!vp.mobile, screenWidth: vp.width, screenHeight: vp.height }).catch(e => log("own viewport", e.message));
+    else await tab.cdp.send("Emulation.clearDeviceMetricsOverride").catch(() => {});
+    const mobile = !!(vp && vp.mobile);
+    await tab.cdp.send("Emulation.setTouchEmulationEnabled", { enabled: mobile }).catch(() => {});
+    if (mobile !== !!tab.mobile) {
+      // Mobile layout (meta viewport, overlay scrollbars) needs a fresh load.
+      tab.mobile = mobile;
+      if (!/^(about:|chrome)/.test(tab.page.url())) await this.reloadTab(tab);
+    }
+  }
+
+  // The device size a tab is meant to have ({ width, height,
+  // mobile }), or null when it follows the window.
+  fixedSize(tab) {
+    if (!tab || tab.sweep) return null;
+    if (tab.owner) return tab.ownVp || null;
+    if (tab !== this.active || !this.override || this.multi) return null;
+    const e = this.computeEffective();
+    return { ...this.cssSize(e), mobile: !!e.mobile };
+  }
+
+  // Chrome drops a tab's device size behind the engine's back: when the tab
+  // comes into view in a window that is on screen, and sometimes when it is
+  // captured there (the engine then still believes the size is set). Look at
+  // the size the page really has and set it again when it is gone: before and
+  // after every tool call, and whenever the page says it resized (onResized).
+  // Returns a note for the agent when the size was gone.
+  async holdViewport(tab, when, wait = 250) {
+    if (tab && tab.holding) await tab.holding;
+    const want = this.fixedSize(tab);
+    if (!want || !tab.page || tab.page.isClosed() || tab.vpBusy) return "";
+    // A mobile page may lay out wider than the device (no viewport meta): its
+    // visual viewport at scale 1 is the device width either way.
+    const read = () =>
+      withTimeout(
+        tab.page.evaluate(() => ({ iw: innerWidth, ih: innerHeight, dw: window.visualViewport ? Math.round(visualViewport.width * visualViewport.scale) : innerWidth })),
+        2000,
+        "size check"
+      ).catch(() => null);
+    const off = m => !!m && (want.mobile ? Math.abs(m.dw - want.width) > 2 : m.iw !== want.width);
+    let m = await read();
+    if (!off(m)) return "";
+    // A size that was only just set may still be on its way.
+    await sleep(wait);
+    m = await read();
+    if (!off(m) || this.fixedSize(tab) === null) return "";
+    tab.sizeLost = (tab.sizeLost || 0) + 1;
+    log(`viewport lost ${when}: the page is ${m.iw}x${m.ih}${want.mobile ? ` (visual ${m.dw})` : ""}, expected ${want.width}x${want.height}${want.mobile ? " mobile" : ""}${tab.owner ? " (a session's own tab)" : ""}. Recent tools: ${this.recentTools.join(", ")}. Setting it again.`);
+    // Chrome ignores a size it believes is set already: take it off first.
+    await tab.cdp.send("Emulation.clearDeviceMetricsOverride").catch(() => {});
+    if (tab.owner) await this.setOwnViewport(tab, tab.ownVp);
+    else {
+      tab.viewportKey = null;
+      await this.applyViewport();
+    }
+    await sleep(200);
+    return `[The page had lost its fixed viewport (it was ${m.iw}×${m.ih} instead of ${want.width}×${want.height}${want.mobile ? " mobile" : ""}); it was set again before this call. Results of calls made since the size was last confirmed may have been taken at the wrong size.]\n`;
+  }
+
+  // The page says its size changed. With a fixed size that is Chrome dropping
+  // it (the user switched to the tab, or looked at the window): put it back at
+  // once, not only at the next tool call.
+  onResized(tab) {
+    if (!tab || tab.holding || !this.tabs.includes(tab) || !this.fixedSize(tab)) return;
+    const p = this.holdViewport(tab, "(the page resized by itself)", 60)
+      .catch(() => "")
+      .finally(() => tab.holding === p && (tab.holding = null));
+    tab.holding = p;
+  }
+
+  async ownSize(tab) {
+    const m = await withTimeout(tab.page.evaluate(() => ({ w: innerWidth, h: innerHeight, dpr: devicePixelRatio })), 3000, "measure").catch(() => null);
+    const vp = tab.ownVp;
+    if (vp) return { width: vp.width, height: vp.height, dpr: (m && m.dpr) || 1, mobile: !!vp.mobile };
+    return m ? { width: m.w, height: m.h, dpr: m.dpr || 1, mobile: false } : this.effective;
+  }
+
+  // A session is over (its MCP server exited): the tabs it had to itself are
+  // closed, except one the user is looking at.
+  async endSession(id) {
+    const s = this.sessions.get(id);
+    if (!s) return;
+    this.sessions.delete(id);
+    if (this.sharedBy && this.sharedBy.id === id) this.sharedBy = null;
+    for (const t of this.tabs.filter(x => x.owner === id)) {
+      t.owner = null;
+      await this.setFocusEmu(t, false);
+      if (this.tabs.length > 1 && !(await this.pageVisible(t))) await t.page.close().catch(() => {});
+    }
+    log(`Claude session ${s.n} ended`);
+    this.pushAway();
+    this.saveSession();
+  }
+
+  // Shows where Claude acts: Claude's own pointer drawn over the page (the
+  // real mouse isn't used).
+  agentAt(kind, loc, T) {
+    const tab = this.cur;
+    if (!tab || !tab.page || tab.page.isClosed()) return;
+    const at = loc && T ? { x: T.ox + loc.x * T.s, y: T.oy + loc.y * T.s } : null;
+    tab.page.mainFrame().evaluate((k, p) => window.__cbUi && window.__cbUi.agent && window.__cbUi.agent(k, p), kind, at).catch(() => {});
   }
 
   tabList() {
@@ -1501,17 +1683,11 @@ class Engine {
       url: t.nav.url,
       loading: !!t.nav.loading,
       active: t === this.active,
-      media: !!(t.media && (t.media.camera || t.media.mic)),
     }));
   }
 
-  broadcastTabs() {
-    this.broadcast({ t: "tabs", tabs: this.tabList() });
-    this.saveSession();
-  }
-
   tabByRef(ref) {
-    if (ref === undefined || ref === null || ref === "") return this.active;
+    if (ref === undefined || ref === null || ref === "") return this.cur;
     if (typeof ref === "number" || /^\d+$/.test(String(ref))) return this.tabs[Number(ref)] || null;
     return this.tabs.find(t => t.id === ref) || null;
   }
@@ -1520,6 +1696,7 @@ class Engine {
   async setupDownloads() {
     try {
       this.browserCdp = await this.browser.target().createCDPSession();
+      this.browserCdp.on("*", this.heard);
     } catch (e) {
       log("browser session", e.message);
     }
@@ -1536,13 +1713,11 @@ class Engine {
 
   // Page-level download events: these fire without taking downloads over.
   watchDownloads(tab) {
-    if (CURSOR_MODE || tab.mirror) return;
     tab.cdp.on("Page.downloadWillBegin", ev => {
       if (this.downloads.some(x => x.guid === ev.guid)) return;
       const d = { guid: ev.guid, url: ev.url, name: ev.suggestedFilename || "download", state: "inProgress", received: 0, total: 0, path: null, at: Date.now() };
       this.downloads.unshift(d);
       this.downloads.length = Math.min(this.downloads.length, 30);
-      this.broadcast({ t: "download", ...d });
     });
     tab.cdp.on("Page.downloadProgress", ev => {
       const d = this.downloads.find(x => x.guid === ev.guid);
@@ -1552,11 +1727,7 @@ class Engine {
       if (ev.state === "completed") {
         d.state = "completed";
         d.path = ev.filePath || this.guessDownloadPath(d);
-        this.broadcast({ t: "download", ...d });
-      } else if (ev.state === "canceled") {
-        d.state = "canceled";
-        this.broadcast({ t: "download", ...d });
-      }
+      } else if (ev.state === "canceled") d.state = "canceled";
     });
   }
 
@@ -1596,37 +1767,11 @@ class Engine {
     return best ? best.full : path.join(DOWNLOAD_DIR, safe);
   }
 
-  // Saves a file we fetched ourselves (staged under DOWNLOAD_TMP/<guid>) into
-  // ~/Downloads with a unique name.
-  finishDownload(d) {
-    const src = path.join(DOWNLOAD_TMP, d.guid);
-    const safe = path.basename(d.name).replace(/[\/\\:*?"<>|]/g, "_") || "download";
-    const ext = path.extname(safe);
-    const base = safe.slice(0, safe.length - ext.length);
-    fs.mkdirSync(DOWNLOAD_DIR, { recursive: true });
-    let dest = path.join(DOWNLOAD_DIR, safe);
-    for (let i = 1; fs.existsSync(dest); i++) dest = path.join(DOWNLOAD_DIR, `${base} (${i})${ext}`);
-    try {
-      fs.renameSync(src, dest);
-    } catch {
-      try {
-        fs.copyFileSync(src, dest);
-        fs.rmSync(src, { force: true });
-      } catch (e) {
-        log("download move", e.message);
-        return src;
-      }
-    }
-    return dest;
-  }
-
   // ---------- file uploads ----------
+  // Only while one of Claude's tools runs (see toolInTab): the user's own
+  // clicks open Chrome's real file dialog.
   onFileChooser(tab, ev) {
     tab.pendingChooser = { backendNodeId: ev.backendNodeId, mode: ev.mode, at: Date.now() };
-    const userInitiated = Date.now() - this.lastUserInput.at < 2000;
-    if (tab === this.active && userInitiated) {
-      this.broadcast({ t: "fileChooser", multiple: ev.mode === "selectMultiple", requester: this.lastUserInput.client });
-    }
   }
 
   async setFiles(tab, paths) {
@@ -1638,26 +1783,9 @@ class Engine {
     return files;
   }
 
-  saveUploads(files) {
-    const dir = path.join(HOME, "uploads", crypto.randomBytes(6).toString("hex"));
-    fs.mkdirSync(dir, { recursive: true });
-    return files.map(f => {
-      const p = path.join(dir, path.basename(f.name || "file").replace(/[\/\\]/g, "_"));
-      fs.writeFileSync(p, Buffer.from(f.data, "base64"));
-      return p;
-    });
-  }
-
-  // Chrome's own DevTools frontend, served through our port; the CDP socket
-  // is proxied (token in the path) so Chrome's debug port never needs exposing.
-  devtoolsPath() {
-    if (!this.chromePort || !this.targetId) return null;
-    return `/devtools/inspector.html?panel=console&ws=127.0.0.1:${PORT}/cdp/${TOKEN}/${this.targetId}`;
-  }
-
   // ---------- page errors (the red badge, "send to Claude") ----------
   noteError(tab, kind, text, frames) {
-    if (!tab || tab.mirror) return;
+    if (!tab) return;
     const list = (tab.errorList = tab.errorList || []);
     const msg = String(text).slice(0, 1500);
     const last = list[list.length - 1];
@@ -1722,18 +1850,6 @@ class Engine {
   }
 
   // ---------- annotated screenshots ----------
-  // The viewer sends the image with the user's marks drawn on it, plus the
-  // marks in page coordinates; here they are tied to elements and source lines.
-  async annotate(target, msg, requester) {
-    const marks = (Array.isArray(msg.marks) ? msg.marks : []).slice(0, 12);
-    const s = (target && target.pageScale) || 1;
-    const scaled = marks.map(m => (m.kind === "arrow" ? { kind: "arrow", x1: m.x1 / s, y1: m.y1 / s, x2: m.x2 / s, y2: m.y2 / s } : { kind: "rect", x: m.x / s, y: m.y / s, w: m.w / s, h: m.h / s }));
-    const found = await target.page.evaluate(ms => (window.__cb && window.__cb.describeMarks ? window.__cb.describeMarks(ms) : []), scaled).catch(() => []);
-    const image = String(msg.image || "").replace(/^data:image\/png;base64,/, "");
-    const vp = target.mirror ? target.mirror : this.cssSize();
-    await this.reportAnnotation({ marks: scaled, found, image, url: target.failedUrl || target.page.url(), vp, label: target.mirror ? target.mirror.label : "", note: msg.note }, requester);
-  }
-
   // marks: in the page's CSS px; found: describeMarks() of the page. Saves
   // the picture and stores the report for browser_picked. Returns the file.
   async reportAnnotation({ marks, found, image, url, vp, label, note: rawNote }, requester) {
@@ -1744,7 +1860,7 @@ class Engine {
     const lines = [
       `[Annotated screenshot — Claude Browser. The user drew ${marks.length === 1 ? "a mark" : `${marks.length} numbered marks`} on the page to show what they mean; the image is attached${image ? ` (also saved at ${file})` : ""}.]`,
       `Page: ${url}`,
-      `Viewport: ${vp.width}×${vp.height}${label ? ` (${label}${WINDOW_MODE ? " pane of the side-by-side view" : ""})` : ""}`,
+      `Viewport: ${vp.width}×${vp.height}${label ? ` (${label}${" pane of the side-by-side view"})` : ""}`,
     ];
     const note = String(rawNote || "").trim();
     if (note) lines.push(`User's note: ${note}`);
@@ -1778,7 +1894,15 @@ class Engine {
     // Requests not answered yet (requestId -> start time): the side-by-side
     // page starts the next pane's load only while this is low.
     const pending = (tab.pending = new Map());
-    const settled = id => pending.delete(id);
+    // Requests still waiting for the first byte of their answer (for networkIdle).
+    const waiting = (tab.waiting = new Map());
+    const answered = id => {
+      if (waiting.delete(id)) tab.netAt = Date.now();
+    };
+    const settled = id => {
+      pending.delete(id);
+      answered(id);
+    };
     cdp.send("Network.enable", { maxTotalBufferSize: 64 * 1024 * 1024, maxResourceBufferSize: 8 * 1024 * 1024 }).catch(() => {});
     const finish = (e, at) => {
       if (e.done) return;
@@ -1812,7 +1936,9 @@ class Engine {
         done: false,
       };
       live.set(ev.requestId, e);
-      pending.set(ev.requestId, Date.now());
+      pending.set(ev.requestId, e.at);
+      waiting.set(ev.requestId, e.at);
+      tab.netAt = e.at;
       this.net.push(e);
       if (this.net.length > 1600) {
         // A dev server loads hundreds of modules per page: let those go first
@@ -1824,6 +1950,7 @@ class Engine {
       }
     });
     cdp.on("Network.responseReceived", ev => {
+      answered(ev.requestId);
       const e = live.get(ev.requestId);
       if (!e) return;
       e.status = ev.response.status;
@@ -1863,6 +1990,24 @@ class Engine {
       if (ev.corsErrorStatus) e.error += ` (CORS: ${ev.corsErrorStatus.corsError})`;
       finish(e, ev.timestamp);
     });
+  }
+
+  // Waits until no request of the tab has been waiting for its answer for
+  // idleMs (true), or until timeoutMs has passed (false).
+  async networkIdle(tab, idleMs, timeoutMs) {
+    const end = Date.now() + timeoutMs;
+    while (tab && tab.waiting && this.tabs.includes(tab)) {
+      const now = Date.now();
+      // A request with no answer after 15s is not one to wait for.
+      for (const [id, at] of tab.waiting) {
+        if (now - at > 15000) tab.waiting.delete(id);
+        else break;
+      }
+      if (!tab.waiting.size && now - (tab.netAt || 0) >= idleMs) return true;
+      if (now >= end) return false;
+      await sleep(Math.min(40, end - now));
+    }
+    return false;
   }
 
   async networkTool(args) {
@@ -1917,10 +2062,10 @@ class Engine {
     }
 
     // List.
-    const tabIdx = this.tabs.indexOf(this.active);
-    // panes:true adds the other devices of the side-by-side view.
-    let rows = this.net.filter(e => this.tabs.includes(e.tab) || (args.panes && this.mirrors.includes(e.tab)));
-    if (!args.allTabs) rows = rows.filter(e => e.tab === this.active || (args.panes && e.tab.mirror));
+    const tabIdx = this.tabs.indexOf(this.cur);
+    let rows = this.net.filter(e => this.tabs.includes(e.tab));
+    if (!args.allTabs) rows = rows.filter(e => e.tab === this.cur);
+    else rows = rows.filter(e => this.mayUse(e.tab));
     if (args.sinceSeq) rows = rows.filter(e => e.seq > args.sinceSeq);
     const types = args.types && args.types.length ? new Set(args.types.map(t => String(t).toLowerCase())) : args.all ? null : new Set(["fetch", "xhr", "document", "websocket", "eventsource"]);
     if (types) rows = rows.filter(e => types.has(e.type) || e.error || e.status >= 400);
@@ -1950,8 +2095,7 @@ class Engine {
     const lines = rows.map(e => {
       const st = e.error ? "ERR" : e.status || "…";
       const url = origin && e.url.startsWith(origin) ? e.url.slice(origin.length) || "/" : e.url;
-      const who = args.panes ? `${(e.tab.mirror ? e.tab.mirror.key : "shared").padEnd(8)}` : "";
-      return `#${e.seq}  ${who}${String(st).padEnd(3)} ${e.method.padEnd(6)} ${e.type.padEnd(8)} ${(e.ms == null ? "…" : e.ms + "ms").padStart(7)} ${kb(e.size).padStart(8)}  ${url.length > 160 ? url.slice(0, 160) + "…" : url}${e.error ? `  — ${e.error}` : ""}`;
+      return `#${e.seq}  ${String(st).padEnd(3)} ${e.method.padEnd(6)} ${e.type.padEnd(8)} ${(e.ms == null ? "…" : e.ms + "ms").padStart(7)} ${kb(e.size).padStart(8)}  ${url.length > 160 ? url.slice(0, 160) + "…" : url}${e.error ? `  — ${e.error}` : ""}`;
     });
     return text(
       `${total > rows.length ? `Showing the last ${rows.length} of ${total} matching requests` : `${rows.length} request${rows.length === 1 ? "" : "s"}`}${args.allTabs ? " (all tabs)" : ` (tab ${tabIdx})`}${types && !args.types ? ", API calls and documents only (all:true for everything)" : ""}. Details with headers and bodies: browser_network({ id: N }).\n` +
@@ -1961,24 +2105,6 @@ class Engine {
   }
 
   // ---------- side-by-side view ----------
-  isShown(tab) {
-    return !!tab && (tab === this.active || this.mirrors.includes(tab));
-  }
-
-  shownTabs() {
-    return [this.active, ...this.mirrors].filter(Boolean);
-  }
-
-  // 0 = the shared tab, 1.. = mirrors, in the order the viewer lays them out.
-  paneIndex(tab) {
-    const i = this.mirrors.indexOf(tab);
-    return i === -1 ? 0 : i + 1;
-  }
-
-  paneTab(n) {
-    return (n > 0 && this.mirrors[n - 1]) || this.active;
-  }
-
   // A device of the side-by-side view at the size chosen for it.
   device(key) {
     const d = DEVICES[key];
@@ -1998,109 +2124,27 @@ class Engine {
     } else delete this.sizes[key];
     this.saveSession();
     if (!this.multi) return;
-    if (WINDOW_MODE) return this.pushPanes();
-    const d = this.device(key);
-    const mirror = this.mirrors.find(m => m.mirror.key === key);
-    if (mirror) {
-      mirror.mirror = d;
-      await this.applyMirrorViewport(mirror);
-      this.kickFrame(mirror);
-    } else if (this.multi.keys[this.multi.keys.length - 1] === key) {
-      this.override = { width: d.width, height: d.height, mobile: d.mobile };
-      await this.applyViewport();
-      if (this.active) this.kickFrame(this.active);
-    }
-    this.broadcast(this.multiState());
+    return this.pushPanes();
   }
 
   multiState() {
     if (!this.multi) return { t: "multi", on: false, panes: [], sizes: this.sizes };
-    if (WINDOW_MODE) return { t: "multi", on: true, keys: this.multi.keys, sizes: this.sizes, primary: this.primaryKey(), scale: this.multiScaleMode, panes: this.multi.keys.map((k, i) => ({ pane: i, ...this.device(k) })) };
-    const primary = this.device(this.multi.keys[this.multi.keys.length - 1]);
-    return { t: "multi", on: true, keys: this.multi.keys, sizes: this.sizes, panes: [{ pane: 0, ...primary }, ...this.mirrors.map((m, i) => ({ pane: i + 1, ...m.mirror }))] };
-  }
-
-  async applyMirrorViewport(tab) {
-    const d = tab.mirror;
-    // Window mode: 0 keeps the window's real pixel ratio (sharp on any screen).
-    const dpr = WINDOW_MODE ? 0 : this.effective.dpr || 1;
-    await withTimeout(tab.cdp.send("Emulation.setDeviceMetricsOverride", { width: d.width, height: d.height, deviceScaleFactor: dpr, mobile: !!d.mobile, screenWidth: d.width, screenHeight: d.height }), 8000, "mirror size").catch(e => log("mirror viewport", e.message));
-    await tab.cdp.send("Emulation.setTouchEmulationEnabled", { enabled: !!d.mobile }).catch(() => {});
-    tab.mobile = !!d.mobile;
-  }
-
-  async closeMirror(tab) {
-    tab.closingByUs = true;
-    const i = this.mirrors.indexOf(tab);
-    if (i !== -1) this.mirrors.splice(i, 1);
-    await tab.page.close().catch(() => {});
+    return { t: "multi", on: true, keys: this.multi.keys, sizes: this.sizes, primary: this.primaryKey(), scale: this.multiScaleMode, panes: this.multi.keys.map((k, i) => ({ pane: i, ...this.device(k) })) };
   }
 
   // keys: which devices to show (two or more turns the view on).
   async setMulti(keys) {
-    if (WINDOW_MODE) return this.setMultiWindow(keys);
-    const want = DEVICE_ORDER.filter(k => Array.isArray(keys) && keys.includes(k));
-    await this.ensure();
-    if (want.length < 2) {
-      if (!this.multi) return;
-      const prev = this.multi.prevOverride;
-      this.multi = null;
-      for (const m of [...this.mirrors]) await this.closeMirror(m);
-      this.override = prev || null;
-      if (this.active) this.active.viewportKey = null;
-      await this.applyViewport();
-      this.broadcast(this.multiState());
-      if (this.active) this.kickFrame(this.active);
-      return;
-    }
-    const prevOverride = this.multi ? this.multi.prevOverride : this.override;
-    this.multi = { keys: want, prevOverride };
-    this.lastMultiKeys = want;
-    const primary = this.device(want[want.length - 1]);
-    const mirrorKeys = want.slice(0, -1);
-    for (const m of [...this.mirrors]) if (!mirrorKeys.includes(m.mirror.key)) await this.closeMirror(m);
-    const url = this.active ? this.active.failedUrl || this.active.nav.url : "";
-    for (const key of mirrorKeys) {
-      if (this.mirrors.some(m => m.mirror.key === key)) continue;
-      // Its own window: only the front tab of a window is rendered, so a
-      // mirror opened as a tab would blank the shared tab (or itself).
-      this.creatingTab = true;
-      let page;
-      try {
-        const known = new Set(this.browser.targets());
-        await this.browserCdp.send("Target.createTarget", { url: "about:blank", newWindow: true, background: true });
-        const target = await this.browser.waitForTarget(t => t.type() === "page" && !known.has(t), { timeout: 8000 });
-        page = await target.page();
-      } finally {
-        this.creatingTab = false;
-      }
-      if (!page) throw new Error("could not open a preview window");
-      const tab = await this.addTab(page, { mirror: this.device(key) });
-      await this.applyMirrorViewport(tab);
-      if (url && !/^about:/.test(url)) this.loadInTurn(tab, () => page.goto(url, { waitUntil: "domcontentloaded", timeout: 30000 }).catch(() => {}));
-    }
-    this.mirrors.sort((a, b) => DEVICE_ORDER.indexOf(a.mirror.key) - DEVICE_ORDER.indexOf(b.mirror.key));
-    this.override = { width: primary.width, height: primary.height, mobile: primary.mobile };
-    await this.applyViewport();
-    this.broadcast(this.multiState());
-    this.setSync();
-    // Opening other windows can leave the shared tab's stream silent: restart it.
-    if (this.active && this.active.screencasting) {
-      this.active.screencasting = false;
-      await this.active.cdp.send("Page.stopScreencast").catch(() => {});
-    }
-    if (this.clients.size) await this.startScreencast();
-    for (const t of this.shownTabs()) this.kickFrame(t);
+    return this.setMultiWindow(keys);
   }
 
-  // ---------- window mode: side-by-side in the tab itself ----------
+  // ---------- side-by-side in the tab itself ----------
   // The tab's own document is replaced by the side-by-side page (shell.html),
   // served at the page's address through request interception. Each pane is
   // a same-origin iframe of the real page at one device size, so it is one
   // tab with one DevTools, and the address bar keeps showing the page.
   shellTab() {
     const m = this.multi;
-    return WINDOW_MODE && m && m.tab && this.tabs.includes(m.tab) ? m.tab : null;
+    return m && m.tab && this.tabs.includes(m.tab) ? m.tab : null;
   }
 
   // The widest device: the pane Claude's tools act on.
@@ -2153,7 +2197,6 @@ class Engine {
   async pushPanes() {
     const tab = this.shellTab();
     if (tab) await tab.page.mainFrame().evaluate((list, primary) => window.__cbShell && window.__cbShell.setPanes(list, primary), this.multi.keys.map(k => this.device(k)), this.primaryKey()).catch(() => {});
-    this.broadcast(this.multiState());
     this.pushUi();
   }
 
@@ -2175,7 +2218,6 @@ class Engine {
         if (cur === this.active) await this.applyViewport();
         await cur.page.evaluate(u => location.replace(u), url).catch(() => {});
       }
-      this.broadcast(this.multiState());
       this.pushUi();
       return;
     }
@@ -2201,7 +2243,6 @@ class Engine {
     }
     await tab.cdp.send("Fetch.enable", { patterns: [{ urlPattern: "*", resourceType: "Document", requestStage: "Request" }] });
     await tab.page.evaluate(u => location.replace(u), url).catch(() => {});
-    this.broadcast(this.multiState());
     this.pushUi();
   }
 
@@ -2231,7 +2272,7 @@ class Engine {
   // Where Claude's tools act: the page itself, or in the side-by-side view
   // the widest pane. ox/oy/s map the pane's coordinates to the tab's.
   async toolTarget() {
-    const tab = this.active;
+    const tab = this.cur;
     if (tab && this.shellTab() === tab) {
       const key = this.primaryKey();
       for (let i = 0; i < 24; i++) {
@@ -2257,7 +2298,7 @@ class Engine {
     return n;
   }
 
-  // ---------- window mode: the toolbar in the page ----------
+  // ---------- the toolbar in the page ----------
   uiState(tab = this.active) {
     const o = this.override;
     return {
@@ -2270,34 +2311,37 @@ class Engine {
       prefs: this.uiPrefs,
       bridge: this.bridgeConnected(),
       sweep: tab && tab.sweep ? { on: true, paused: !!tab.sweep.paused, done: !!tab.sweep.done, label: tab.sweep.label || "" } : { on: false },
+      // Claude works in a background tab: the title of that tab, for the notice in this one.
+      away: tab ? this.awayFor(tab) : "",
+      // A Claude session has this tab to itself: the notice says which.
+      owned: tab ? this.ownedFor(tab) : "",
     };
   }
 
   pushUi(tab = this.active) {
-    if (!WINDOW_MODE || !tab || !tab.page || tab.page.isClosed()) return;
+    if (!tab || !tab.page || tab.page.isClosed()) return;
     tab.page.mainFrame().evaluate(s => window.__cbUi && window.__cbUi.state(s), this.uiState(tab)).catch(() => {});
   }
 
   pushUiSoon() {
-    if (!WINDOW_MODE) return;
     clearTimeout(this.uiTimer);
     this.uiTimer = setTimeout(() => this.pushUi(), 120);
   }
 
   uiToast(text, tab = this.active) {
-    if (!WINDOW_MODE || !tab || !tab.page || tab.page.isClosed()) return;
+    if (!tab || !tab.page || tab.page.isClosed()) return;
     tab.page.mainFrame().evaluate(t => window.__cbUi && window.__cbUi.toast(t), String(text)).catch(() => {});
   }
 
   // Hides the toolbar (mode "all") or all but the drawn marks ("marks") for
   // a screenshot; null shows it again.
   async uiCapture(tab, mode) {
-    if (!WINDOW_MODE || !tab) return;
+    if (!tab) return;
     await withTimeout(tab.page.mainFrame().evaluate(m => (window.__cbUi ? window.__cbUi.capture(m) : true), mode), 1500, "toolbar").catch(() => {});
   }
 
   bridgeConnected() {
-    for (const c of this.clients.values()) if (c.bridge && c.ws.readyState === 1) return true;
+    for (const c of this.clients.values()) if (c.ws.readyState === 1) return true;
     return false;
   }
 
@@ -2306,7 +2350,7 @@ class Engine {
   // (update / full-reload / error), webpack-dev-server (invalid / ok /
   // errors / static-changed) and Next.js (building / built / sync).
   onDevFrame(tab, raw) {
-    if (tab.mirror || typeof raw !== "string" || raw.length > 300000 || raw[0] !== "{") return;
+    if (typeof raw !== "string" || raw.length > 300000 || raw[0] !== "{") return;
     let m;
     try {
       m = JSON.parse(raw);
@@ -2380,10 +2424,10 @@ class Engine {
     }
     if (frame !== tab.page.mainFrame()) return null; // inside an iframe of the page: no picture
     const eff = this.effective;
-    const clip = { x: x0 + snap.scroll.x, y: y0 + snap.scroll.y, width: x1 - x0, height: y1 - y0, scale: 1 / ((eff.dpr || 1) * (eff.zoom || 1)) };
+    const clip = { x: x0 + snap.scroll.x, y: y0 + snap.scroll.y, width: x1 - x0, height: y1 - y0, scale: 1 / (eff.dpr || 1) };
     await this.uiCapture(tab, "all");
     try {
-      return await withTimeout(tab.page.screenshot({ encoding: "base64", type: "png", clip }), 8000, "screenshot");
+      return await this.shoot(tab, clip, true);
     } finally {
       await this.uiCapture(tab, null);
     }
@@ -2403,7 +2447,7 @@ class Engine {
       pick = this.picks.find(x => x.kind === "element" && x.id === Number(args.pick));
       if (!pick) throw new Error(`no pick ${args.pick} (picks so far: ${this.picks.filter(x => x.kind === "element").map(x => x.id).join(", ") || "none"})`);
     } else if (args.ref || args.selector || args.text) specKey = JSON.stringify({ ref: args.ref || null, selector: args.selector || null, text: args.text || null });
-    const tab = pick ? pick.tab : this.active;
+    const tab = pick ? pick.tab : this.cur;
     if (!tab || !this.tabs.includes(tab) || tab.page.isClosed()) throw new Error(pick ? `the tab of pick ${pick.id} is closed` : "no tab");
     const base = pick ? pick.verifyBase || pick.base || null : specKey ? this.verifyBases.get(specKey) || null : null;
 
@@ -2453,7 +2497,7 @@ class Engine {
       frame = t.frame;
       spec = base ? { ref: base.ref, selector: base.selector } : t.spec;
     } else {
-      const T = tab === this.active && T0 && T0.pane ? await this.toolTarget() : T0;
+      const T = tab === this.cur && T0 && T0.pane ? await this.toolTarget() : T0;
       frame = T ? T.frame : tab.page.mainFrame();
       if (specKey) spec = base ? { ref: base.ref, selector: base.selector } : { ref: args.ref, selector: args.selector, text: args.text };
     }
@@ -2581,7 +2625,7 @@ class Engine {
       return { tab, frame: frame || tab.page.mainFrame(), spec: { ref: p.ref, selector: p.selector }, pick: p };
     }
     if (!args.ref && !args.selector && !args.text) throw new Error("Pass pick (the number on a pick card), or ref, selector or text");
-    return { tab: this.active, frame: T ? T.frame : this.page.mainFrame(), spec: { ref: args.ref, selector: args.selector, text: args.text }, pick: null };
+    return { tab: this.cur, frame: T ? T.frame : this.page.mainFrame(), spec: { ref: args.ref, selector: args.selector, text: args.text }, pick: null };
   }
 
   async inspectTool(args, T) {
@@ -2873,7 +2917,7 @@ class Engine {
 
   // Side-by-side: each pane logs the same errors; keep one of each.
   paneEcho(tab, key) {
-    if (!WINDOW_MODE || this.shellTab() !== tab) return false;
+    if (this.shellTab() !== tab) return false;
     const now = Date.now();
     const seen = (tab.paneLog = tab.paneLog || new Map());
     const at = seen.get(key);
@@ -2897,9 +2941,6 @@ class Engine {
     if (alive && !forceOpen) {
       await this.browserCdp.send("Target.closeTarget", { targetId: tab.devtoolsId }).catch(() => {});
       tab.devtoolsId = null;
-    } else if (!alive && CURSOR_MODE) {
-      // Cursor's Chromium has no Target.openDevTools; its own toolbar has a DevTools button.
-      this.toast("Use the DevTools button in Cursor's browser toolbar");
     } else if (!alive) {
       try {
         const r = await this.browserCdp.send("Target.openDevTools", { targetId: tab.id });
@@ -2930,6 +2971,28 @@ class Engine {
       log("copy image", e.message.split("\n")[0]);
       return false;
     }
+  }
+
+  // A picture of a part of the page (page coordinates), taken on the tab's
+  // own protocol session. Chrome keeps device emulation per session: a capture
+  // sent on another one (puppeteer's page.screenshot uses its own) ends with
+  // the page's emulation switched off behind the engine's back. A mobile page
+  // then lays out as a desktop one from the first picture on, and the size
+  // itself goes the next time the tab is shown in its window.
+  async shoot(tab, clip, beyond) {
+    let c = { ...clip };
+    if (!beyond) {
+      // Inside the viewport only, as puppeteer does it.
+      const v = await tab.page.evaluate(() => ({ x: visualViewport.pageLeft, y: visualViewport.pageTop, width: visualViewport.width, height: visualViewport.height }));
+      const x = Math.max(c.x, v.x);
+      const y = Math.max(c.y, v.y);
+      c = { ...c, x, y, width: Math.max(Math.min(c.x + c.width, v.x + v.width) - x, 0), height: Math.max(Math.min(c.y + c.height, v.y + v.height) - y, 0) };
+    }
+    const x = Math.round(c.x);
+    const y = Math.round(c.y);
+    c = { x, y, width: Math.max(1, Math.round(c.width + c.x - x)), height: Math.max(1, Math.round(c.height + c.y - y)), scale: c.scale || 1 };
+    const { data } = await withTimeout(tab.cdp.send("Page.captureScreenshot", { format: "png", clip: c, captureBeyondViewport: !!beyond }), 20000, "screenshot");
+    return data;
   }
 
   async capture(tab, clip, uiMode) {
@@ -2996,7 +3059,6 @@ class Engine {
   async setScheme(value) {
     this.colorScheme = value === "light" || value === "dark" ? value : "";
     await Promise.all(this.tabs.map(t => t.cdp && t.cdp.send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: this.colorScheme }] }).catch(() => {})));
-    this.broadcast({ t: "viewportState", effective: this.effective, override: this.override, zoom: this.zoom, colorScheme: this.colorScheme });
     this.pushUi();
   }
 
@@ -3011,12 +3073,18 @@ class Engine {
         this.pickRequester = this.bridgeTarget();
         this.setPickWindow(tab, !!msg.on);
         return J(true);
+      case "showAgentTab":
+        await this.reveal();
+        return J(true);
+      case "workHere":
+        if (tab !== this.active) await this.activate(tab, { user: true });
+        return J(true);
       case "multi":
-        if (tab !== this.active) await this.activate(tab);
+        if (tab !== this.active) await this.activate(tab, { user: true });
         await this.setMulti(msg.on ? this.lastMultiKeys || DEVICE_ORDER : null).catch(e => this.toast(e.message));
         return J(true);
       case "multiKeys":
-        if (tab !== this.active) await this.activate(tab);
+        if (tab !== this.active) await this.activate(tab, { user: true });
         await this.setMulti(Array.isArray(msg.keys) ? msg.keys : null).catch(e => this.toast(e.message));
         return J(true);
       case "multiScale":
@@ -3071,7 +3139,7 @@ class Engine {
         }
       }
       case "clearSite":
-        await this.viewerAction({ ws: { readyState: 0 } }, { name: "clearSite" });
+        await this.clearSite(tab);
         return J(true);
       case "restart":
         setTimeout(() => this.restart().catch(e => log("restart", e.message)), 50);
@@ -3143,8 +3211,9 @@ class Engine {
     if (this.multi || this.shellTab() === tab) return this.uiToast("Turn side by side off to sweep the size", tab);
     let s = tab.sweep;
     if (!s) {
-      // Measure the window itself: no device size, no emulation.
-      const restore = this.override;
+      // Measure the window itself: no device size, no emulation. (A session's
+      // own tab has its own size: the shared tab's is not touched.)
+      const restore = tab.owner ? null : this.override;
       if (restore) {
         this.override = null;
         tab.viewportKey = null;
@@ -3203,13 +3272,34 @@ class Engine {
     }
   }
 
+  // Runs one mouse action of Claude's with the toolbar out of its way: the
+  // action reaches the page under the toolbar, never the toolbar's buttons
+  // (Claude cannot see them, and a click that landed on "Sweep sizes" took a
+  // session's viewport away). `fn` is given `rest(point)` to say where the
+  // pointer ends up, in the tab's coordinates.
+  async pastToolbar(page, fn) {
+    const set = (on, at) => withTimeout(page.mainFrame().evaluate((v, p) => !!(window.__cbUi && window.__cbUi.aside && window.__cbUi.aside(v, p && p.x, p && p.y)), on, at || null), 1500, "toolbar").catch(() => {});
+    await set(true);
+    let at = null;
+    try {
+      return await fn(p => (at = p));
+    } finally {
+      // Not awaited: Chrome runs it after the action, in order, and a click that
+      // navigates must not wait for the old document to answer.
+      set(false, at);
+    }
+  }
+
   // Back to the window's own size (or the device size chosen before).
   async stopSweep(tab) {
     const s = tab.sweep;
     if (!s) return;
     tab.sweep = null;
     tab.viewportKey = null;
-    if (tab === this.active) {
+    if (tab.owner) {
+      // A session's own tab goes back to the size that session fixed, or to the window's.
+      await this.setOwnViewport(tab, tab.ownVp);
+    } else if (tab === this.active) {
       this.override = s.restore || null;
       await this.applyViewport();
     } else await tab.cdp.send("Emulation.clearDeviceMetricsOverride").catch(() => {});
@@ -3269,12 +3359,6 @@ class Engine {
     await this.setMulti(this.multi ? null : this.lastMultiKeys || DEVICE_ORDER);
   }
 
-  // Scroll reporting is only switched on in pages that take part in the view.
-  setSync() {
-    const on = !!this.multi;
-    for (const t of this.shownTabs()) t.page.evaluate(v => window.__cb && window.__cb.setSync && window.__cb.setSync(v), on).catch(() => {});
-  }
-
   // A short fingerprint of what a page's login state hangs on: its cookies and
   // the auth-looking entries of localStorage. Panes share both, but each keeps
   // its own copy of the app's state in memory.
@@ -3304,165 +3388,34 @@ class Engine {
       "storage"
     ).catch(() => "");
     const [c, l] = await Promise.all([cookies, stored]);
-    if (process.env.CB_DEBUG_SYNC) log("print", this.paneIndex(tab), c.replace(/=([^;]{0,10})[^;]*/g, "=$1…"), "|", l.replace(/=([^;]{0,24})[^;]*/g, "=$1…"));
+    if (process.env.CB_DEBUG_SYNC) log("print", c.replace(/=([^;]{0,10})[^;]*/g, "=$1…"), "|", l.replace(/=([^;]{0,24})[^;]*/g, "=$1…"));
     return crypto.createHash("sha1").update(c + "\n" + l).digest("hex");
   }
 
-  // Panes load one after another. Copies of one site starting at the very same
-  // moment trip over each other while they set up shared storage (an app that
-  // probes IndexedDB with a fixed key sees another copy delete its probe).
-  loadInTurn(tab, start) {
-    const run = async () => {
-      if (!tab.page || tab.page.isClosed() || !(this.isShown(tab) || this.tabs.includes(tab))) return;
-      const loaded = new Promise(r => tab.page.once("load", r));
-      if ((await start()) === false) return;
-      await Promise.race([loaded, sleep(8000)]);
-      await sleep(350); // the app's own start-up, right after load
-    };
-    this.loadTurn = (this.loadTurn || Promise.resolve()).then(run, run);
-    return this.loadTurn;
-  }
-
-  // Reload is for the whole side-by-side view, not just the shared tab (which
-  // the caller reloads right after this and which therefore goes first).
-  reloadMirrors(ignoreCache) {
-    if (!this.multi) return;
-    if (this.active) this.loadInTurn(this.active, () => {});
-    for (const m of this.mirrors) {
-      m.syncUntil = Date.now() + 30000;
-      this.loadInTurn(m, () => m.cdp.send("Page.reload", { ignoreCache: !!ignoreCache }).catch(() => {})).then(() => (m.syncUntil = Date.now() + 2500));
-    }
-  }
-
-  // One pane went somewhere: take the others there too.
-  onPaneNav(src, url, within) {
-    if (WINDOW_MODE) return; // the side-by-side page keeps its panes in step itself
-    if (!this.multi || !this.isShown(src) || !/^(https?|file):/i.test(url || "")) return;
-    // A pane that is itself following must not lead (redirects would ping-pong).
-    if (src.syncUntil && Date.now() < src.syncUntil) return;
-    if (src !== this.active && src !== this.lastInputTab) return;
-    const seq = (this.navSyncSeq = (this.navSyncSeq || 0) + 1);
-    this.followNav(src, url, within, seq).catch(e => log("pane sync", e.message));
-  }
-
-  async followNav(src, url, within, seq) {
-    // Signing in or out (or switching account) in one pane changes the session
-    // every pane shares, while the others still hold the old state in memory.
-    // Changing only their route would run the app against that stale state:
-    // at best a wrong page, at worst the app "cleans up" and ends the session
-    // for all of them. Such panes get a real page load instead.
-    const print = within ? await this.sessionPrint(src) : null;
-    if (seq !== this.navSyncSeq || !this.multi) return; // a newer navigation took over
-    if (print) src.sessionPrint = print;
-    for (const t of this.shownTabs()) {
-      if (t === src) continue;
-      const cur = t.failedUrl || t.page.url();
-      const stale = !!print && t.sessionPrint !== print;
-      if (cur === url && !stale) continue;
-      t.syncUntil = Date.now() + 2500;
-      let sameOrigin = false;
-      try {
-        sameOrigin = new URL(cur).origin === new URL(url).origin;
-      } catch {}
-      const go = () => {
-        t.syncUntil = Date.now() + 30000;
-        if (print) t.sessionPrint = print;
-        return this.loadInTurn(t, () => {
-          if (seq !== this.navSyncSeq) return false; // the view has moved on since
-          return t.page.goto(url, { waitUntil: "domcontentloaded", timeout: 30000 }).catch(() => {});
-        }).then(() => {
-          // Still following while the fresh page settles (its own redirects).
-          t.syncUntil = Date.now() + 2500;
-        });
-      };
-      if (within && sameOrigin && !stale) {
-        // A client-side route change: do the same in place instead of reloading.
-        t.page
-          .evaluate(u => {
-            history.pushState(null, "", u);
-            dispatchEvent(new PopStateEvent("popstate", { state: null }));
-          }, url)
-          .then(() => sleep(500))
-          .then(() => {
-            if (seq === this.navSyncSeq && this.isShown(t) && (src.failedUrl || src.page.url()) === url && t.page.url() !== url) go();
-          })
-          .catch(go);
-      } else go();
-    }
-  }
-
-  onPaneScroll(src, msg) {
-    if (WINDOW_MODE) return;
-    if (!this.multi || src !== (this.lastInputTab || this.active)) return;
-    if (src.syncUntil && Date.now() < src.syncUntil) return;
-    for (const t of this.shownTabs()) {
-      if (t !== src) t.page.evaluate((sel, fx, fy) => window.__cb && window.__cb.syncScroll && window.__cb.syncScroll(sel, fx, fy), msg.sel || "", msg.fx || 0, msg.fy || 0).catch(() => {});
-    }
-  }
-
-  // ---------- viewport & screencast ----------
-  // width/height: the size the viewer shows (panel or device). The page lays
-  // out at width/zoom and is rendered at dpr*zoom, which is what browser zoom is.
-  // The next browser start renders at this panel's scale. A change takes
-  // effect at the next start (⋯ › Restart browser), not mid-session.
-  rememberDisplay(dpr) {
-    const v = Math.min(3, Math.max(1, Math.round(Number(dpr) || 1)));
-    if (v === this.savedDisplayScale) return;
-    this.savedDisplayScale = v;
-    try {
-      const old = JSON.parse(fs.readFileSync(DISPLAY_FILE, "utf8"));
-      if (Math.round(Number(old.dpr)) === v) return;
-    } catch {}
-    try {
-      fs.writeFileSync(DISPLAY_FILE, JSON.stringify({ dpr: v }));
-      if (v !== RENDER_SCALE) log("panel scale", v, "differs from browser scale", RENDER_SCALE, "- used from the next browser start");
-    } catch {}
-  }
-
+  // The fixed device size, in the shape the viewport tools report.
   computeEffective() {
-    const panel = this.activeClient && this.clients.get(this.activeClient);
-    const pv = panel && panel.viewport;
-    const panelDpr = (pv && pv.dpr) || DEFAULT_VIEWPORT.dpr;
-    const dpr = this.multi ? Math.min(3, Math.max(0.1, panelDpr * Math.min(1, this.multiViewScale || 1))) : Math.min(3, Math.max(RENDER_SCALE, panelDpr));
-    const zoom = this.zoom || 1;
-    if (this.override) return { width: this.override.width, height: this.override.height, dpr, mobile: !!this.override.mobile, zoom };
-    if (pv && pv.width > 50 && pv.height > 50) return { width: Math.round(pv.width), height: Math.round(pv.height), dpr, mobile: false, zoom };
-    return { ...DEFAULT_VIEWPORT, mobile: false, zoom };
-  }
-
-  // CSS size a tab's frames cover, as frame metadata.
-  paneCssSize(tab) {
-    if (tab.mirror) return { deviceWidth: tab.mirror.width, deviceHeight: tab.mirror.height };
-    const css = this.cssSize();
-    return { deviceWidth: css.width, deviceHeight: css.height };
-  }
-
-  async setMultiViewScale(scale) {
-    const v = Math.min(1, Math.max(0.1, Math.round((Number(scale) || 1) * 1000) / 1000));
-    if (v === this.multiViewScale) return;
-    this.multiViewScale = v;
-    if (!this.multi) return;
-    await this.applyViewport();
-    for (const m of this.mirrors) await this.applyMirrorViewport(m);
+    const o = this.override;
+    return o ? { width: o.width, height: o.height, dpr: this.screenDpr, mobile: !!o.mobile } : this.effective;
   }
 
   // Layout size of the page in CSS px.
   cssSize(eff = this.effective) {
-    const z = eff.zoom || 1;
-    return { width: Math.max(1, Math.round(eff.width / z)), height: Math.max(1, Math.round(eff.height / z)) };
+    return { width: Math.max(1, Math.round(eff.width)), height: Math.max(1, Math.round(eff.height)) };
   }
 
-  // Window mode: the window's own size is the viewport (unless a device size
-  // is chosen). Measure it so screenshots and tools know it.
-  async measureWindow(tab = this.active) {
+  // The window's own size is the viewport (unless a device size is chosen).
+  // Measure it so screenshots and tools know it.
+  async measureWindow(tab = this.cur) {
     if (!tab) return;
     const m = await withTimeout(tab.page.evaluate(() => ({ w: innerWidth, h: innerHeight, dpr: devicePixelRatio })), 3000, "measure").catch(() => null);
-    if (m) this.effective = { width: m.w, height: m.h, dpr: m.dpr || 1, mobile: false, zoom: 1 };
+    if (!m) return;
+    this.screenDpr = m.dpr || 1;
+    this.effective = { width: m.w, height: m.h, dpr: this.screenDpr, mobile: false };
   }
 
   async applyViewport() {
-    if (WINDOW_MODE && this.active && this.active.sweep) return; // the sweep owns the viewport
-    if (WINDOW_MODE && !this.override) {
+    if (this.active && this.active.sweep) return; // the sweep owns the viewport
+    if (!this.override) {
       const tab = this.active;
       if (!tab || !tab.cdp) return;
       if (tab.viewportKey !== "window") {
@@ -3475,12 +3428,10 @@ class Engine {
         }
       }
       await this.measureWindow(tab);
-      this.broadcast({ t: "viewportState", effective: this.effective, override: null, zoom: 1, colorScheme: this.colorScheme });
       return;
     }
     const eff = this.computeEffective();
     this.effective = eff;
-    this.broadcast({ t: "viewportState", effective: eff, override: this.override, zoom: this.zoom, colorScheme: this.colorScheme });
     const tab = this.active;
     if (!tab || !tab.cdp) return;
     // Each tab keeps its own emulation, so apply whenever this tab is stale.
@@ -3502,7 +3453,7 @@ class Engine {
             tab.cdp.send("Emulation.setDeviceMetricsOverride", {
               width: css.width,
               height: css.height,
-              deviceScaleFactor: WINDOW_MODE ? 0 : e.dpr * (e.zoom || 1),
+              deviceScaleFactor: 0,
               mobile: !!e.mobile,
               screenWidth: css.width,
               screenHeight: css.height,
@@ -3526,131 +3477,9 @@ class Engine {
     }
   }
 
-  frameFits(md) {
-    const eff = this.effective;
-    if (!eff || !md || !md.deviceWidth) return true;
-    const css = this.cssSize(eff);
-    return Math.abs(md.deviceWidth - css.width) <= 2 && Math.abs(md.deviceHeight - css.height) <= 2;
-  }
-
-  // Frames that keep coming at the wrong size (emulation lost or never applied
-  // to this tab): re-apply the viewport. Short mismatches during a live resize
-  // are normal, so wait before acting.
-  checkFrameSize(tab, md) {
-    if (this.multi) return;
-    if (this.frameFits(md)) {
-      clearTimeout(tab.sizeHealTimer);
-      tab.sizeHealTimer = null;
-      return;
-    }
-    if (tab.sizeHealTimer) return;
-    tab.sizeHealTimer = setTimeout(async () => {
-      tab.sizeHealTimer = null;
-      if (tab !== this.active || !tab.lastFrame || this.frameFits(tab.lastFrame.metadata)) return;
-      const m = tab.lastFrame.metadata;
-      const css = this.cssSize();
-      log("viewport heal: frame", `${m.deviceWidth}x${m.deviceHeight}`, "expected", `${css.width}x${css.height}`);
-      tab.viewportKey = null;
-      await this.applyViewport();
-      this.kickFrame(tab);
-    }, 700);
-  }
-
-  // Make the compositor produce a fresh frame even on a static page.
-  kickFrame(tab) {
-    if (WINDOW_MODE) return; // nothing is streamed
-    tab.page
-      .evaluate(() => {
-        const d = document.createElement("div");
-        d.style.cssText = "position:fixed;left:0;top:0;width:1px;height:1px;opacity:0.01;pointer-events:none;z-index:2147483647";
-        (document.body || document.documentElement).appendChild(d);
-        requestAnimationFrame(() => requestAnimationFrame(() => d.remove()));
-      })
-      .catch(() => {});
-  }
-
-  // Viewer frame: 16-byte header + image.
-  //   u32 seq | u16 flags (1 = still, 2 = png) | u16 pane | f32 width | f32 height
-  // width/height are the CSS size the image covers, so the viewer maps the
-  // pointer onto the page from the frame itself, whatever size it is showing.
-  packFrame(seq, md, image, flags, pane = 0) {
-    const head = Buffer.alloc(16);
-    head.writeUInt32LE(seq >>> 0, 0);
-    head.writeUInt16LE(flags, 4);
-    head.writeUInt16LE(pane, 6);
-    head.writeFloatLE((md && md.deviceWidth) || 0, 8);
-    head.writeFloatLE((md && md.deviceHeight) || 0, 12);
-    return Buffer.concat([head, image]);
-  }
-
-  // The stream is compressed for speed. When nothing has moved for a moment,
-  // replace the last frame with a crisp one.
-  scheduleSharp(tab) {
-    clearTimeout(tab.sharpTimer);
-    // The still itself can make Chrome emit one more frame: don't chase it.
-    if (tab.sharpDoneAt && Date.now() - tab.sharpDoneAt < 220) return;
-    tab.sharpTimer = setTimeout(() => this.sendSharp(tab).catch(() => {}), SHARP_AFTER_MS);
-  }
-
-  async sendSharp(tab) {
-    if (!this.isShown(tab) || !this.clients.size || tab.hung || !tab.lastFrame || tab.sharpBusy) return;
-    const base = tab.lastFrame;
-    const md = base.metadata || {};
-    const pixels = (md.deviceWidth || 0) * (md.deviceHeight || 0) * Math.pow(this.effective.dpr * (this.effective.zoom || 1), 2);
-    const png = pixels > 0 && pixels < PNG_STILL_MAX_PIXELS;
-    tab.sharpBusy = true;
-    try {
-      const { data } = await withTimeout(
-        tab.cdp.send("Page.captureScreenshot", png ? { format: "png", optimizeForSpeed: true } : { format: "jpeg", quality: 96, optimizeForSpeed: true }),
-        4000,
-        "still frame"
-      );
-      tab.sharpDoneAt = Date.now();
-      if (!this.isShown(tab)) return;
-      // A frame arrived while capturing. Often the capture itself causes it
-      // (always in the side-by-side view), so try again rather than leave a
-      // lossy frame on screen; real motion keeps rescheduling anyway.
-      if (tab.lastFrame !== base) {
-        if ((tab.sharpRetries = (tab.sharpRetries || 0) + 1) <= 2) {
-          clearTimeout(tab.sharpRetryTimer);
-          tab.sharpRetryTimer = setTimeout(() => this.sendSharp(tab).catch(() => {}), SHARP_AFTER_MS);
-        }
-        return;
-      }
-      tab.sharpRetries = 0;
-      const buf = this.packFrame(++this.frameSeq, md, Buffer.from(data, "base64"), png ? 3 : 1, this.paneIndex(tab));
-      tab.lastFrame = { buf, metadata: md, at: Date.now(), still: true };
-      for (const c of this.clients.values()) if (c.ws.readyState === 1 && c.ws.bufferedAmount < 4 * 1024 * 1024) c.ws.send(buf, { binary: true });
-    } finally {
-      tab.sharpBusy = false;
-    }
-  }
-
-  async startScreencast() {
-    if (WINDOW_MODE) return;
-    for (const tab of this.shownTabs()) {
-      if (!tab.cdp || tab.screencasting) continue;
-      try {
-        await withTimeout(tab.cdp.send("Page.startScreencast", { format: "jpeg", quality: STREAM_QUALITY, maxWidth: 8192, maxHeight: 8192, everyNthFrame: 1 }), 8000, "startScreencast");
-        tab.screencasting = true;
-        // Force a fresh frame even if nothing is animating.
-        this.kickFrame(tab);
-      } catch (e) {
-        log("startScreencast", e.message);
-      }
-    }
-  }
-
-  async stopScreencast() {
-    this.flushAcks();
-    for (const tab of this.shownTabs()) {
-      if (!tab.screencasting) continue;
-      tab.screencasting = false;
-      await tab.cdp.send("Page.stopScreencast").catch(() => {});
-    }
-  }
-
-  // ---------- state broadcast ----------
+  // ---------- to the editor windows ----------
+  // Picks (the window named as requester puts it in the Claude prompt) and
+  // short notices for the status bar.
   broadcast(msg) {
     const data = JSON.stringify(msg);
     for (const c of this.clients.values()) if (c.ws.readyState === 1) c.ws.send(data);
@@ -3664,11 +3493,13 @@ class Engine {
   setNav(tab, patch) {
     const before = tab.nav.title + "|" + tab.nav.url + "|" + tab.nav.loading;
     Object.assign(tab.nav, patch);
-    if (tab === this.active) this.broadcast({ t: "nav", ...tab.nav, start: isStartUrl(tab.nav.url) });
-    if (before !== tab.nav.title + "|" + tab.nav.url + "|" + tab.nav.loading) this.broadcastTabs();
+    if (before !== tab.nav.title + "|" + tab.nav.url + "|" + tab.nav.loading) {
+      this.saveSession();
+      if (tab === this.active && tab.bg) this.pushAway();
+    }
   }
 
-  async refreshNav(tab = this.active) {
+  async refreshNav(tab = this.cur) {
     if (!tab || !tab.cdp || tab.page.isClosed()) return;
     try {
       const h = await withTimeout(tab.cdp.send("Page.getNavigationHistory"), 5000, "history");
@@ -3686,9 +3517,8 @@ class Engine {
   }
 
   pushLog(type, text, where = "", tab = null) {
-    if (tab && tab.mirror) return; // the shared tab already reports the same page
     const tabIdx = tab ? this.tabs.indexOf(tab) : -1;
-    this.logs.push({ seq: ++this.logSeq, time: Date.now(), type, text: String(text).slice(0, 2000), where, tab: tabIdx });
+    this.logs.push({ seq: ++this.logSeq, time: Date.now(), type, text: String(text).slice(0, 2000), where, tab: tabIdx, owner: (tab && tab.owner) || "" });
     if (this.logs.length > 500) this.logs.splice(0, this.logs.length - 500);
     if (tab && (type === "error" || type === "pageerror")) {
       tab.errors++;
@@ -3696,47 +3526,10 @@ class Engine {
         // One message per burst is plenty for a badge.
         clearTimeout(this.errorTimer);
         this.errorTimer = setTimeout(() => {
-          if (!this.active) return;
-          this.broadcast({ t: "errors", count: this.active.errors });
-          this.pushUi(this.active);
+          if (this.active) this.pushUi(this.active);
         }, 150);
       }
     }
-  }
-
-  // ---------- camera / microphone permission ----------
-  async onPermissionRequest(tab, msg) {
-    const origin = msg.origin;
-    const decision = this.permDecisions[origin] || (isLocalOrigin(origin) ? "allow" : null);
-    if (decision) return this.answerPermission(tab, msg.id, origin, decision === "allow");
-    if (!this.clients.size) {
-      this.pushLog("dialog", `camera/mic request from ${origin} denied (no viewer to ask)`, "", tab);
-      return this.answerPermission(tab, msg.id, origin, false);
-    }
-    const id = ++this.permSeq;
-    this.permPending.set(id, { tab, pageId: msg.id, origin });
-    if (tab !== this.active) await this.activate(tab);
-    this.broadcast({ t: "permission", id, origin, kinds: msg.kinds });
-  }
-
-  async answerPermission(tab, pageId, origin, allow) {
-    this.pushLog("dialog", `camera/mic ${allow ? "allowed" : "blocked"} for ${origin}`, "", tab);
-    // The request may come from any frame; only the one holding this id reacts.
-    await Promise.all(tab.page.frames().map(f => f.evaluate((id, ok) => window.__cb && window.__cb.permissionReply(id, ok), pageId, allow).catch(() => {})));
-  }
-
-  async onPermissionReply({ id, allow, remember }) {
-    const p = this.permPending.get(id);
-    if (!p) return;
-    this.permPending.delete(id);
-    if (remember) {
-      this.permDecisions[p.origin] = allow ? "allow" : "block";
-      try {
-        fs.writeFileSync(PERMS_FILE, JSON.stringify(this.permDecisions, null, 2));
-      } catch {}
-    }
-    this.broadcast({ t: "permissionDone", id });
-    if (this.tabs.includes(p.tab)) await this.answerPermission(p.tab, p.pageId, p.origin, !!allow);
   }
 
   onPageEmit(tab, json) {
@@ -3747,66 +3540,52 @@ class Engine {
       return;
     }
     // The toolbar and the side-by-side page ask and get an answer back.
-    if (msg.t === "ui" && WINDOW_MODE) return this.onUi(tab, msg).catch(e => (log("ui", msg.a, e.message), "null"));
-    if (msg.t === "permission") {
-      this.onPermissionRequest(tab, msg).catch(e => log("permission", e.message));
-      return;
-    }
+    if (msg.t === "ui") return this.onUi(tab, msg).catch(e => (log("ui", msg.a, e.message), "null"));
     if (msg.t === "ready" || msg.t === "title") {
       this.refreshNav(tab);
       // A new document starts with pick mode off: carry it across navigations.
       if (msg.t === "ready" && msg.top && tab.picking) tab.page.evaluate(() => window.__cb && window.__cb.setPick(true)).catch(() => {});
       // A pane that (re)loaded while picking picks too.
       if (msg.t === "ready" && msg.pane && tab.picking) this.setPickWindow(tab, true);
-      if (msg.t === "ready" && msg.top && this.multi && this.isShown(tab)) tab.page.evaluate(() => window.__cb && window.__cb.setSync && window.__cb.setSync(true)).catch(() => {});
       return;
     }
-    if (msg.t === "shown" && WINDOW_MODE) {
-      if (this.tabs.includes(tab) && tab !== this.active) this.activate(tab).catch(e => log("follow tab", e.message));
+    if (msg.t === "shown") {
+      this.onShown(tab).catch(e => log("follow tab", e.message));
       return;
     }
-    if (msg.t === "touched" && WINDOW_MODE) {
-      // Real input in one of the device windows: that one leads scroll/nav sync.
-      this.lastInputTab = tab;
+    if (msg.t === "hidden") {
+      this.onHidden(tab);
       return;
     }
-    if (msg.t === "wantMulti" && WINDOW_MODE) {
+    if (msg.t === "resized") {
+      if (!msg.pane) this.onResized(tab);
+      return;
+    }
+    if (msg.t === "wantMulti") {
       this.toggleMulti().catch(e => this.toast(e.message));
       return;
     }
-    if (msg.t === "wantPick" && WINDOW_MODE) {
+    if (msg.t === "wantPick") {
       this.pickRequester = this.bridgeTarget();
       this.setPickWindow(tab, !!msg.on);
       return;
     }
-    if (msg.t === "wantAnnotate" && WINDOW_MODE) {
+    if (msg.t === "wantAnnotate") {
       tab.page.mainFrame().evaluate(() => window.__cbUi && window.__cbUi.annotate()).catch(() => {});
       return;
     }
     if (msg.t === "pickState") {
       // In the side-by-side page every pane reports; the toolbar shows any.
-      if (!WINDOW_MODE || !msg.pane) tab.picking = !!msg.on;
+      if (!msg.pane) tab.picking = !!msg.on;
       this.pushUiSoon();
-    }
-    if (!this.isShown(tab)) return;
-    const pane = this.paneIndex(tab);
-    if (msg.t === "context") {
-      const s = tab.pageScale || 1;
-      this.broadcast({ ...msg, pane, x: msg.x * s, y: msg.y * s, canGoBack: tab.nav.canGoBack, canGoForward: tab.nav.canGoForward, requester: this.lastUserInput.client });
-    } else if (msg.t === "scroll") {
-      this.onPaneScroll(tab, msg);
-    } else if (msg.t === "cursor") {
-      if (!pane) this.cursor = msg.v;
-      this.broadcast({ ...msg, pane });
-    } else if (msg.t === "pickState") {
-      if (!pane) this.broadcast(msg);
     } else if (msg.t === "pick") {
       // Picked in one pane: the others leave pick mode too.
-      if (!msg.keep && WINDOW_MODE) this.setPickWindow(tab, false);
-      else if (!msg.keep) this.setPickAll(false, tab);
+      if (!msg.keep) this.setPickWindow(tab, false);
       const requester = this.pickRequester;
       const url = tab.page.url();
       const title = (this.nav && this.nav.title) || "";
+      // Picked in another tab than the one Claude works in: this is the tab meant.
+      if (!tab.owner && tab !== this.active && this.tabs.includes(tab)) this.activate(tab, { user: true }).catch(e => log("pick tab", e.message));
       resolveChain(msg.chain)
         .catch(e => {
           log("pick resolve", e.message);
@@ -3820,7 +3599,7 @@ class Engine {
           this.basePick(pick);
           this.picks.length = Math.min(this.picks.length, 20);
           this.broadcast({ t: "picked", id: pick.id, report: pick.report, chain, target, selector: msg.selector, url, at: msg.at, requester, title, keep: !!msg.keep });
-          if (WINDOW_MODE) this.uiToast(this.sentText(`Pick ${pick.id}`), tab);
+          this.uiToast(this.sentText(`Pick ${pick.id}`), tab);
         });
     } else if (msg.t === "resolveSrc" && typeof msg.marker === "string") {
       resolveMarkers(msg.marker)
@@ -3828,37 +3607,28 @@ class Engine {
         .then(v => tab.page.evaluate((m, val) => window.__cb && window.__cb.setResolvedSrc(m, val), msg.marker, v))
         .catch(() => {});
     } else if (msg.t === "pickCancelled") {
-      if (WINDOW_MODE) this.setPickWindow(tab, false);
+      this.setPickWindow(tab, false);
       tab.picking = false;
-      this.setPickAll(false, tab);
-      this.broadcast({ t: "pickState", on: false });
-    } else if (msg.t === "media") {
-      tab.media = { camera: !!msg.camera, mic: !!msg.mic };
-      if (tab === this.active) this.broadcast({ t: "media", ...tab.media });
-      this.broadcastTabs();
-    } else if (msg.t === "popup") {
-      // Native <select>/date/color popups don't render headless: the viewer
-      // draws its own. Convert layout px to what the viewer shows.
-      const s = tab.pageScale || 1;
-      const r = msg.rect;
-      this.broadcast({ ...msg, pane, rect: { x: r.x * s, y: r.y * s, width: r.width * s, height: r.height * s }, requester: this.lastUserInput.client });
     }
   }
 
-  // The Cursor window that gets picks made in the Chrome window: the one
+  // The editor window that gets picks made in the Chrome window: the one
   // focused last, else any connected one.
   bridgeTarget() {
-    const a = this.activeClient && this.clients.get(this.activeClient);
-    if (a && a.bridge) return this.activeClient;
-    for (const [id, c] of this.clients) if (c.bridge) return id;
-    return this.activeClient || null;
+    if (this.activeClient && this.clients.get(this.activeClient)) return this.activeClient;
+    return [...this.clients.keys()].pop() || null;
   }
 
-  // Bring the Chrome window to the front (window mode).
+  // Bring the Chrome window to the front.
   async showWindow(url) {
+    if (!this.browser || !this.browser.connected) this.wantFront = true;
     await this.ensure();
-    if (url) await this.navigate({ url }).catch(e => this.toast(e.message));
-    if (this.active) await withTimeout(this.active.page.bringToFront(), 5000, "bringToFront").catch(() => {});
+    if (url) await this.navigate({ action: "goto", url }).catch(e => this.toast(e.message));
+    await this.raiseWindow();
+  }
+
+  async raiseWindow() {
+    await this.reveal();
     const exe = this.executablePath || "";
     if (process.platform === "darwin" && /\.app\//.test(exe) && this.browserInfo && this.browserInfo.kind !== "system") {
       try {
@@ -3867,17 +3637,13 @@ class Engine {
     }
   }
 
-  setPickAll(on, except) {
-    for (const t of this.shownTabs()) {
-      if (t === except) continue;
-      t.page.evaluate(v => window.__cb && window.__cb.isPicking() !== v && window.__cb.setPick(v), !!on).catch(() => {});
-    }
-  }
-
-  // ---------- viewer clients ----------
-  async addClient(ws, role) {
+  // ---------- the editor's bridge ----------
+  // Each editor window keeps a light connection to the engine: it receives the
+  // picks made in the Chrome window, and its commands (open, pick, side by
+  // side) arrive here. Connecting must not start a browser.
+  addClient(ws) {
     const id = crypto.randomBytes(6).toString("hex");
-    const client = { ws, viewport: null, bridge: role === "bridge" };
+    const client = { ws };
     this.clients.set(id, client);
     this.touch();
     ws.on("message", (data, isBinary) => {
@@ -3889,72 +3655,22 @@ class Engine {
       } catch {
         return;
       }
-      this.onClientMessage(id, client, msg).catch(e => log("client msg", msg.t, e.message));
+      this.onClientMessage(id, msg).catch(e => log("client msg", msg.t, e.message));
     });
     ws.on("close", () => {
       this.clients.delete(id);
-      if (this.activeClient === id) {
-        this.activeClient = [...this.clients.keys()].pop() || null;
-        this.applyViewport().catch(() => {});
-      }
-      if (!this.clients.size) this.stopScreencast();
+      if (this.activeClient === id) this.activeClient = [...this.clients.keys()].pop() || null;
     });
     ws.on("error", () => {});
-    const hello = () => ({
-      t: "hello",
-      id,
-      version: VERSION,
-      tabs: this.tabList(),
-      devtools: this.devtoolsPath(),
-      nav: { ...this.nav, start: isStartUrl(this.nav.url) },
-      cursor: this.cursor,
-      override: this.override,
-      effective: this.effective,
-      zoom: this.zoom,
-      colorScheme: this.colorScheme,
-      status: this.status,
-      browser: this.browserInfo && { kind: this.browserInfo.kind, version: this.browserInfo.version || "" },
-      errors: this.active ? this.active.errors : 0,
-      hung: !!(this.active && this.active.hung),
-      picking: !!(this.active && this.active.picking),
-      multi: this.multiState(),
-    });
-    ws.send(JSON.stringify(hello()));
-    // The editor's bridge (window mode) only listens for picks: connecting it
-    // must not start a browser.
-    if (client.bridge) {
-      if (!this.activeClient || !this.clients.get(this.activeClient)) this.activeClient = id;
-      return;
-    }
-    try {
-      await this.ensure();
-      if (ws.readyState !== 1) return;
-      ws.send(JSON.stringify(hello()));
-      for (const t of this.shownTabs()) if (t.lastFrame) ws.send(t.lastFrame.buf, { binary: true });
-      await this.startScreencast();
-      if (this.active) this.kickFrame(this.active);
-    } catch (e) {
-      log("ensure on connect", e);
-      this.setStatus("failed", `Could not start the browser: ${e.message.split("\n")[0]}`);
-    }
+    ws.send(JSON.stringify({ t: "hello", id, version: VERSION }));
+    if (!this.activeClient || !this.clients.get(this.activeClient)) this.activeClient = id;
   }
 
-  async onClientMessage(id, client, msg) {
-    // Input carries the pane it happened in; everything else means the shared tab.
-    const target = this.paneTab(msg.pane || 0);
-    const cdp = target ? target.cdp : null;
-    const scale = (target && target.pageScale) || 1;
+  async onClientMessage(id, msg) {
     switch (msg.t) {
-      case "viewport":
-        client.viewport = { width: msg.width, height: msg.height, dpr: msg.dpr };
-        this.rememberDisplay(msg.dpr);
-        if (msg.active || !this.activeClient) this.activeClient = id;
-        if (this.activeClient === id) await this.applyViewport();
-        return;
-      case "bridge":
-        // The editor extension in window mode: receives picks, drives no viewport.
-        client.bridge = true;
-        if (!this.activeClient || !this.clients.get(this.activeClient)) this.activeClient = id;
+      case "focus":
+        // The editor window focused last gets the picks.
+        this.activeClient = id;
         return;
       case "show":
         await this.showWindow(msg.url);
@@ -3963,181 +3679,12 @@ class Engine {
         await this.ensure();
         await this.toggleMulti().catch(e => this.toast(e.message));
         return;
-      case "focus":
-        if (this.activeClient !== id) {
-          this.activeClient = id;
-          await this.applyViewport();
-        }
-        return;
-      case "multi":
-        await this.setMulti(msg.on ? msg.keys || DEVICE_ORDER : null);
-        return;
-      case "multiScale":
-        await this.setMultiViewScale(msg.scale);
-        return;
-      case "multiSize":
-        await this.setMultiSize(msg.key, msg.width && msg.height ? { width: msg.width, height: msg.height, name: msg.name } : null).catch(e => this.toast(e.message));
-        return;
-      case "device":
-        if (this.multi) await this.setMulti(null);
-        this.override = msg.device ? { width: msg.device.width, height: msg.device.height, mobile: !!msg.device.mobile } : null;
-        await this.applyViewport();
-        return;
-      case "ping":
-        client.ws.send(JSON.stringify({ t: "pong", n: msg.n }));
-        return;
-      case "ack": {
-        // Everything up to this frame has been drawn (or skipped) by the viewer.
-        for (const [seq, fn] of this.pendingAcks) if (seq <= msg.seq) fn();
-        return;
-      }
-      case "zoom": {
-        let z = 1;
-        if (msg.dir) {
-          const i = ZOOMS.reduce((best, v, idx) => (Math.abs(v - this.zoom) < Math.abs(ZOOMS[best] - this.zoom) ? idx : best), 0);
-          z = ZOOMS[Math.min(ZOOMS.length - 1, Math.max(0, i + (msg.dir > 0 ? 1 : -1)))];
-        }
-        this.zoom = z;
-        await this.applyViewport();
-        return;
-      }
-      case "scheme":
-        await this.setScheme(msg.value);
-        return;
-      case "action":
-        await this.viewerAction(client, msg, id);
-        return;
-      case "annotate":
-        if (target) await this.annotate(target, msg, id);
-        return;
-      case "errorList":
-        client.ws.send(JSON.stringify(await this.errorSummary(this.active)));
-        return;
-      case "sendErrors":
-        await this.sendErrors(Array.isArray(msg.ids) ? msg.ids : null, id);
-        return;
-      case "mouse":
-        if (!cdp) return;
-        if (msg.type !== "mouseMoved") this.lastInputTab = target;
-        if (target && target.picking) {
-          // Picking is decided here, not by the page's own click handling, so
-          // disabled controls and click-swallowing overlays can be picked too.
-          const tab = target;
-          if (msg.type === "mousePressed") {
-            tab.swallowRelease = true;
-            if ((msg.button || "left") === "left") {
-              this.pickRequester = id;
-              const s = scale;
-              tab.page.evaluate((x, y, keep) => window.__cb && window.__cb.pickAt(x, y, keep), msg.x / s, msg.y / s, !!(msg.modifiers & 8)).catch(e => log("pick", e.message));
-            }
-            return;
-          }
-          if (msg.type === "mouseReleased" && tab.swallowRelease) {
-            tab.swallowRelease = false;
-            return;
-          }
-        }
-        if (msg.type === "mousePressed") {
-          this.lastUserInput = { at: Date.now(), client: id };
-          this.noteInput(`click ${Math.round(msg.x)},${Math.round(msg.y)}`);
-        }
-        cdp
-          .send("Input.dispatchMouseEvent", {
-            type: msg.type,
-            x: msg.x / scale,
-            y: msg.y / scale,
-            button: msg.button || "none",
-            buttons: msg.buttons || 0,
-            clickCount: msg.clickCount || 0,
-            modifiers: msg.modifiers || 0,
-          })
-          .catch(() => {});
-        return;
-      case "wheel":
-        if (!cdp) return;
-        this.lastInputTab = target;
-        cdp
-          .send("Input.dispatchMouseEvent", { type: "mouseWheel", x: msg.x / scale, y: msg.y / scale, deltaX: msg.dx, deltaY: msg.dy, modifiers: msg.modifiers || 0 })
-          .catch(() => {});
-        return;
-      case "key": {
-        if (!cdp) return;
-        if (msg.type !== "keyUp") {
-          this.lastUserInput = { at: Date.now(), client: id };
-          // Key names only (no typed characters: this may be a password field).
-          const m = msg.modifiers || 0;
-          const mods = (m & 4 ? "Meta+" : "") + (m & 2 ? "Ctrl+" : "") + (m & 1 ? "Alt+" : "") + (m & 8 ? "Shift+" : "");
-          this.noteInput(`key ${mods}${msg.key && msg.key.length === 1 ? "<char>" : msg.key}${msg.commands ? " " + msg.commands : ""}`);
-        }
-        const p = { type: msg.type, modifiers: msg.modifiers || 0 };
-        for (const k of ["key", "code", "text", "unmodifiedText", "windowsVirtualKeyCode", "nativeVirtualKeyCode", "autoRepeat", "location", "commands"]) {
-          if (msg[k] !== undefined) p[k] = msg[k];
-        }
-        cdp.send("Input.dispatchKeyEvent", p).catch(() => {});
-        return;
-      }
-      case "text":
-        if (cdp && msg.text) cdp.send("Input.insertText", { text: msg.text }).catch(() => {});
-        return;
-      case "copy": {
-        if (!target) return;
-        const text = await target.page.evaluate(() => (window.__cb ? window.__cb.selectionText() : String(getSelection()))).catch(() => "");
-        if (msg.cut && text) cdp && cdp.send("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "Delete", code: "Delete", windowsVirtualKeyCode: 46 }).catch(() => {});
-        client.ws.send(JSON.stringify({ t: "clipboard", text }));
-        return;
-      }
-      case "nav":
-        await this.navigate(msg);
-        return;
-      case "suggest":
-        client.ws.send(JSON.stringify({ t: "suggestions", seq: msg.seq, q: msg.q, items: history.suggest(msg.q) }));
-        return;
-      case "forget":
-        history.remove(msg.url);
-        return;
       case "pick":
         await this.ensure();
         this.pickRequester = id;
-        if (WINDOW_MODE) {
-          await this.showWindow();
-          this.setPickWindow(this.active, !!msg.on);
-          return;
-        }
-        await this.page.evaluate(on => window.__cb && window.__cb.setPick(on), !!msg.on).catch(() => {});
-        this.setPickAll(!!msg.on, this.active);
+        await this.showWindow();
+        this.setPickWindow(this.active, !!msg.on);
         return;
-      case "restart":
-        await this.restart();
-        return;
-      case "tab": {
-        if (msg.action === "new") await this.newTab(msg.url || START_URL);
-        else if (msg.action === "switch") await this.activate(this.tabByRef(msg.id));
-        else if (msg.action === "close") await this.closeTab(this.tabByRef(msg.id));
-        return;
-      }
-      case "permissionReply":
-        await this.onPermissionReply(msg);
-        return;
-      case "popupResult": {
-        if (!target) return;
-        await target.page.evaluate((ref, value) => window.__cb && window.__cb.setValue(ref, value), msg.ref, msg.value).catch(() => {});
-        return;
-      }
-      case "files": {
-        const paths = Array.isArray(msg.paths) ? msg.paths.filter(p => typeof p === "string" && fs.existsSync(p)) : [];
-        if (!paths.length) {
-          if (this.active) this.active.pendingChooser = null;
-          return;
-        }
-        await this.setFiles(this.active, paths).catch(e => this.toast(e.message));
-        return;
-      }
-      case "filesData": {
-        if (!Array.isArray(msg.files) || !msg.files.length) return;
-        const paths = this.saveUploads(msg.files);
-        await this.setFiles(this.active, paths).catch(e => this.toast(e.message));
-        return;
-      }
     }
   }
 
@@ -4145,7 +3692,7 @@ class Engine {
     const page = await this.ensure();
     if (action === "goto") {
       const target = normalizeUrl(url);
-      this.setNav(this.active, { url: target, loading: true });
+      this.setNav(this.cur, { url: target, loading: true });
       try {
         await page.goto(target, { waitUntil: "domcontentloaded", timeout: 30000 });
       } catch (e) {
@@ -4153,11 +3700,9 @@ class Engine {
         throw e;
       }
     } else if (action === "reload") {
-      if (this.active && this.active.hung && !CURSOR_MODE) return this.replaceTab(this.active);
-      this.reloadMirrors(false);
-      if (CURSOR_MODE) {
-        await Promise.all([page.waitForNavigation({ waitUntil: "domcontentloaded", timeout: 15000 }).catch(() => {}), this.reloadTab(this.active)]);
-      } else await page.reload({ waitUntil: "domcontentloaded", timeout: 30000 }).catch(e => this.toast(e.message.split("\n")[0]));
+      const tab = this.cur;
+      if (tab && tab.hung) return this.replaceTab(tab);
+      await page.reload({ waitUntil: "domcontentloaded", timeout: 30000 }).catch(e => this.toast(e.message.split("\n")[0]));
     } else if (action === "back" || action === "forward") {
       const h = await this.cdp.send("Page.getNavigationHistory");
       const idx = h.currentIndex + (action === "back" ? -1 : 1);
@@ -4174,128 +3719,34 @@ class Engine {
     await this.recover("restart requested");
   }
 
-  // Things the viewer's ⋯ menu and shortcuts ask for.
-  async viewerAction(client, msg, clientId) {
-    const tab = this.active;
-    const reply = m => client.ws.readyState === 1 && client.ws.send(JSON.stringify(m));
-    // Right-click menu items act on the pane that was clicked.
-    const pane = this.paneTab(msg.pane || 0);
-    const ps = (pane && pane.pageScale) || 1;
-    switch (msg.name) {
-      case "openTab":
-        if (/^(https?|file|data|blob):/i.test(msg.url || "")) await this.newTab(msg.url);
-        return;
-      case "pickPoint":
-        this.pickRequester = clientId;
-        if (pane) await pane.page.evaluate((x, y) => window.__cb && window.__cb.pickPoint(x, y), msg.x / ps, msg.y / ps).catch(e => log("pickPoint", e.message));
-        return;
-      case "inspect": {
-        // The console's inspect() makes DevTools reveal a node, but only the
-        // DevTools that asked: so ask through its own (proxied) connection.
-        if (!pane) return;
-        const expr = `inspect((window.__cb && window.__cb.hitTest(${Number(msg.x) / ps}, ${Number(msg.y) / ps})) || document.elementFromPoint(${Number(msg.x) / ps}, ${Number(msg.y) / ps}))`;
-        for (let i = 0; i < 40; i++) {
-          const ups = [...(devtoolsUpstreams.get(pane.id) || [])].filter(u => u.readyState === 1);
-          if (ups.length) {
-            // A freshly opened DevTools needs a moment before it listens.
-            if (i > 0) await sleep(900);
-            for (const u of ups) u.send(JSON.stringify({ id: 900000000 + Math.floor(Math.random() * 1e6), method: "Runtime.evaluate", params: { expression: expr, includeCommandLineAPI: true } }));
-            return;
-          }
-          await sleep(150);
-        }
-        return;
-      }
-      case "saveImage": {
-        if (!pane || !msg.url) return;
-        try {
-          let buf;
-          let type = "";
-          if (/^data:/i.test(msg.url)) {
-            const m = /^data:([^;,]*)(;base64)?,(.*)$/s.exec(msg.url);
-            type = m[1];
-            buf = m[2] ? Buffer.from(m[3], "base64") : Buffer.from(decodeURIComponent(m[3]));
-          } else {
-            // Through the page, so cookies and blob: URLs work; plain fetch as a fallback.
-            const got = await withTimeout(pane.page.evaluate(u => window.__cb.fetchAsBase64(u), msg.url), 15000, "image").catch(() => null);
-            if (got && got.data) {
-              buf = Buffer.from(got.data, "base64");
-              type = got.type;
-            } else {
-              const res = await fetch(msg.url, { signal: AbortSignal.timeout(15000) });
-              if (!res.ok) throw new Error(`HTTP ${res.status}`);
-              buf = Buffer.from(await res.arrayBuffer());
-              type = res.headers.get("content-type") || "";
-            }
-          }
-          let name = "image";
-          try {
-            name = decodeURIComponent(path.basename(new URL(msg.url).pathname)) || "image";
-          } catch {}
-          if (/^(data|blob):/i.test(msg.url)) name = "image";
-          if (!path.extname(name)) name += "." + ((/image\/([a-z0-9+]+)/i.exec(type) || [])[1] || "png").replace("jpeg", "jpg").replace("svg+xml", "svg");
-          const guid = crypto.randomBytes(8).toString("hex");
-          fs.mkdirSync(DOWNLOAD_TMP, { recursive: true });
-          fs.writeFileSync(path.join(DOWNLOAD_TMP, guid), buf);
-          const d = { guid, url: msg.url.slice(0, 300), name, state: "completed", received: buf.length, total: buf.length, path: null, at: Date.now() };
-          d.path = this.finishDownload(d);
-          this.downloads.unshift(d);
-          this.downloads.length = Math.min(this.downloads.length, 30);
-          this.broadcast({ t: "download", ...d });
-        } catch (e) {
-          this.toast(`Could not save the image: ${e.message.split("\n")[0]}`);
-        }
-        return;
-      }
-      case "hardReload":
-        this.reloadMirrors(true);
-        if (tab) await this.reloadTab(tab, true).catch(e => this.toast(e.message.split("\n")[0]));
-        return;
-      case "replaceTab":
-        await this.replaceTab(tab);
-        return;
-      case "clearSite": {
-        if (!tab) return;
-        let origin = "";
-        try {
-          origin = new URL(tab.failedUrl || tab.page.url()).origin;
-        } catch {}
-        if (!/^https?:/.test(origin)) return this.toast("Nothing to clear for this page");
-        await tab.cdp.send("Storage.clearDataForOrigin", { origin, storageTypes: "all" }).catch(e => log("clearSite", e.message));
-        // Cookies are per host, not per origin.
-        const { cookies } = await tab.cdp.send("Network.getCookies", { urls: [origin] }).catch(() => ({ cookies: [] }));
-        for (const c of cookies || []) await tab.cdp.send("Network.deleteCookies", { name: c.name, domain: c.domain, path: c.path }).catch(() => {});
-        this.reloadMirrors(true);
-        await this.reloadTab(tab, true);
-        this.toast(`Cleared cookies and storage for ${new URL(origin).host}`);
-        return;
-      }
-      case "screenshot": {
-        if (!tab) return;
-        const { data } = await withTimeout(tab.cdp.send("Page.captureScreenshot", { format: "png" }), 8000, "screenshot");
-        fs.mkdirSync(SHOTS_DIR, { recursive: true });
-        const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
-        const file = path.join(SHOTS_DIR, `screenshot-${stamp}.png`);
-        fs.writeFileSync(file, Buffer.from(data, "base64"));
-        reply({ t: "shot", path: file, data });
-        return;
-      }
-    }
+  // The toolbar's "Clear site data": cookies and storage of the page's site, then a fresh load.
+  async clearSite(tab) {
+    if (!tab) return;
+    let origin = "";
+    try {
+      origin = new URL(tab.failedUrl || tab.page.url()).origin;
+    } catch {}
+    if (!/^https?:/.test(origin)) return this.toast("Nothing to clear for this page");
+    await tab.cdp.send("Storage.clearDataForOrigin", { origin, storageTypes: "all" }).catch(e => log("clearSite", e.message));
+    // Cookies are per host, not per origin.
+    const { cookies } = await tab.cdp.send("Network.getCookies", { urls: [origin] }).catch(() => ({ cookies: [] }));
+    for (const c of cookies || []) await tab.cdp.send("Network.deleteCookies", { name: c.name, domain: c.domain, path: c.path }).catch(() => {});
+    await this.reloadTab(tab, true);
+    this.toast(`Cleared cookies and storage for ${new URL(origin).host}`);
   }
 
   // ---------- agent tools ----------
   async settle(prevUrl) {
     await sleep(120);
     if (!this.page) return "";
-    try {
-      await this.page.waitForNetworkIdle({ idleTime: 350, timeout: 2500 });
-    } catch {}
+    await this.networkIdle(this.cur, 350, 2500);
+    if (!this.page) return "";
     const url = this.page.url();
     return url !== prevUrl ? `\nNavigated to: ${url}` : "";
   }
 
   newErrorsSince(seq) {
-    const errs = this.logs.filter(l => l.seq > seq && (l.type === "error" || l.type === "pageerror" || l.type === "network"));
+    const errs = this.myLogs().filter(l => l.seq > seq && (l.type === "error" || l.type === "pageerror" || l.type === "network"));
     if (!errs.length) return "";
     return "\nNew errors:\n" + errs.slice(-8).map(l => `  [${l.type}] ${l.text.split("\n")[0].slice(0, 300)}`).join("\n");
   }
@@ -4311,14 +3762,67 @@ class Engine {
     return res;
   }
 
-  async tool(name, args = {}) {
+  // A tool call. `sid` names the Claude session it comes from ("" when unknown:
+  // then it acts on the shared tab, as every call did before sessions).
+  async tool(name, args = {}, sid = "") {
+    const s = this.session(sid);
+    const ctx = { s, live: true };
+    try {
+      return await toolCtx.run(ctx, async () => {
+        let note = s ? await this.sessionEnter(s, name, args) : "";
+        this.recentTools.push(`${name}${s ? "#" + s.n : ""}@${new Date().toISOString().slice(11, 19)}`);
+        if (this.recentTools.length > 12) this.recentTools.shift();
+        let sized = null;
+        if (name !== "restart" && name !== "viewport" && this.browser && this.browser.connected) {
+          const lost = await this.holdViewport(this.cur, `before ${name}`).catch(() => "");
+          if (lost) note = (note ? note + "\n" : "") + lost.trim();
+          if (this.fixedSize(this.cur)) sized = this.cur;
+        }
+        try {
+          let out;
+          for (let tries = 0; ; tries++) {
+            const seq = sized ? sized.sizeLost || 0 : 0;
+            out = await this.toolInTab(name, args);
+            // The size can go while the call runs (Chrome drops it when the tab is
+            // shown or captured in a window on screen): a picture taken then is
+            // taken again; any other result says so.
+            if (!sized || sized !== this.cur || !this.fixedSize(sized)) break;
+            await this.holdViewport(sized, `during ${name}`, 60).catch(() => "");
+            if ((sized.sizeLost || 0) === seq) break;
+            if (name === "screenshot" && tries < 2) continue;
+            note = (note ? note + "\n" : "") + "[While this call ran, the page lost its fixed viewport for a moment (Chrome dropped it); it is set again. If the result depends on the page's size, repeat the call.]";
+            break;
+          }
+          return note ? [{ type: "text", text: note }, ...out] : out;
+        } finally {
+          if (s) this.sessionLeave(s);
+        }
+      });
+    } finally {
+      // Timers and sockets started inside the call outlive it: they see the shared tab again.
+      ctx.live = false;
+    }
+  }
+
+  async toolInTab(name, args = {}) {
     const mine = name !== "verify";
     if (mine) this.busyTools++;
+    const guard = await this.toolGuard(name).catch(() => null);
+    if (guard) this.guard = guard;
+    // An upload control Claude clicks must not open the real file
+    // dialog (it blocks the window and waits for the user): browser_upload answers it.
+    const chooserTab = CHOOSER_TOOLS.has(name) && this.cur && this.cur.cdp ? this.cur : null;
+    if (chooserTab) await chooserTab.cdp.send("Page.setInterceptFileChooserDialog", { enabled: true }).catch(() => {});
     try {
       return await this.runTool(name, args);
     } finally {
       if (mine) this.busyTools--;
       if (ACTING_TOOLS.has(name)) this.lastAct = { at: Date.now(), seq: this.logSeq };
+      if (chooserTab && this.tabs.includes(chooserTab)) chooserTab.cdp.send("Page.setInterceptFileChooserDialog", { enabled: false }).catch(() => {});
+      if (guard) {
+        if (guard.popup) this.giveBack(guard);
+        setTimeout(() => this.guard === guard && (this.guard = null), 1500);
+      }
     }
   }
 
@@ -4327,12 +3831,17 @@ class Engine {
     const text = t => [{ type: "text", text: t }];
     if (name === "restart") {
       await this.restart();
+      // The tab in use is still loading its page: report it once it is there.
+      if (this.firstLoad) await Promise.race([this.firstLoad, sleep(8000)]);
+      const t = this.cur;
+      if (t && t.page && !t.page.isClosed()) this.setNav(t, { url: t.failedUrl || t.page.url(), title: await t.page.title().catch(() => t.nav.title) });
       return text(`Browser restarted (${this.tabs.length} tab${this.tabs.length === 1 ? "" : "s"} reopened). URL: ${this.nav.url}`);
     }
     if (this.recovering) await this.recovering;
     const page = await this.ensure();
-    if (WINDOW_MODE && !this.override) await this.measureWindow();
-    // In the side-by-side view (window mode) tools act on the widest pane.
+    const own = this.cur && this.cur.owner ? this.cur : null; // this session's own tab (not the shared one)
+    if (!this.override && !own) await this.measureWindow();
+    // In the side-by-side view tools act on the widest pane.
     const T = ["snapshot", "screenshot", "click", "hover", "type", "press", "scroll", "wait", "evaluate", "react", "upload", "select", "inspect", "verify"].includes(name) ? await this.toolTarget() : null;
     const fr = T ? T.frame : page.mainFrame();
     const toTab = (x, y) => ({ x: T.ox + x * T.s, y: T.oy + y * T.s });
@@ -4344,14 +3853,13 @@ class Engine {
     switch (name) {
       case "navigate": {
         if (args.url) {
-          this.broadcast({ t: "agent", kind: "navigate" });
           await this.navigate({ action: "goto", url: args.url });
         } else if (args.action) {
           await this.navigate({ action: args.action });
         } else throw new Error("Pass url or action");
         await this.settle(prevUrl);
         await this.refreshNav();
-        const now = this.page || page; // Cursor mode: a reload swaps the page
+        const now = this.page || page;
         return text(`URL: ${now.url()}\nTitle: ${await now.title().catch(() => "")}${this.newErrorsSince(seq)}`);
       }
 
@@ -4361,10 +3869,10 @@ class Engine {
       }
 
       case "screenshot": {
-        if (args.viewports && WINDOW_MODE && T.pane) {
+        if (args.viewports && T.pane) {
           // The side-by-side view: each pane at its device size.
-          const tab = this.active;
-          await page.waitForNetworkIdle({ idleTime: 400, timeout: 6000 }).catch(() => {});
+          const tab = this.cur;
+          await this.networkIdle(tab, 400, 6000);
           const out = [];
           for (const key of this.multi.keys) {
             const r = await this.paneRect(tab, key);
@@ -4376,10 +3884,10 @@ class Engine {
           }
           return out;
         }
-        if (args.viewports && WINDOW_MODE) {
+        if (args.viewports) {
           // Side-by-side is off: emulate each device on the shared tab in
           // turn, then give the window its own size back.
-          const tab = this.active;
+          const tab = this.cur;
           const out = [];
           await this.uiCapture(tab, "all");
           try {
@@ -4393,31 +3901,12 @@ class Engine {
             }
           } finally {
             await tab.cdp.send("Emulation.setTouchEmulationEnabled", { enabled: false }).catch(() => {});
-            tab.viewportKey = null;
-            await this.applyViewport();
+            if (tab.owner) await this.setOwnViewport(tab, tab.ownVp || null, true);
+            else {
+              tab.viewportKey = null;
+              await this.applyViewport();
+            }
             await this.uiCapture(tab, null);
-          }
-          return out;
-        }
-        if (args.viewports) {
-          // One image per device of the side-by-side view (turned on if needed).
-          if (!this.multi) {
-            await this.setMulti(DEVICE_ORDER);
-            await sleep(600);
-          }
-          await Promise.all(this.mirrors.map(m => m.page.waitForNetworkIdle({ idleTime: 400, timeout: 6000 }).catch(() => {})));
-          await sleep(250);
-          const out = [];
-          const state = this.multiState();
-          for (const p of state.panes) {
-            const t = this.paneTab(p.pane);
-            // Panes render at the panel's (small) scale: capture at full size.
-            const at = await t.page.evaluate(() => ({ x: scrollX, y: scrollY })).catch(() => ({ x: 0, y: 0 }));
-            const panel = this.activeClient && this.clients.get(this.activeClient);
-            const want = Math.min(3, Math.max(1, (panel && panel.viewport && panel.viewport.dpr) || 1));
-            const clip = { x: at.x, y: at.y, width: p.width, height: p.height, scale: WINDOW_MODE ? 1 : want / (this.effective.dpr || 1) };
-            const { data } = await withTimeout(t.cdp.send("Page.captureScreenshot", { format: "png", clip }), 8000, "screenshot");
-            out.push({ type: "text", text: `${p.label} ${p.width}×${p.height}${p.pane === 0 ? " (shared tab)" : ""} — ${t.page.url()}` }, { type: "image", data, mimeType: "image/png" });
           }
           return out;
         }
@@ -4425,7 +3914,7 @@ class Engine {
           // An element of a pane shown scaled: clip the tab's picture to it.
           const loc = await this.locate({ ref: args.ref, selector: args.selector }, T);
           const r = loc.rect;
-          const data = await this.capture(this.active, { x: T.ox + r.x * T.s, y: T.oy + r.y * T.s, width: Math.max(1, r.width * T.s), height: Math.max(1, r.height * T.s), scale: 1 / T.s }, null);
+          const data = await this.capture(this.cur, { x: T.ox + r.x * T.s, y: T.oy + r.y * T.s, width: Math.max(1, r.width * T.s), height: Math.max(1, r.height * T.s), scale: 1 / T.s }, null);
           return [{ type: "image", data, mimeType: "image/png" }];
         }
         if (args.ref || args.selector) {
@@ -4434,73 +3923,97 @@ class Engine {
             : await page.$(args.selector);
           const el = handle && handle.asElement();
           if (!el) throw new Error("element not found");
-          await this.uiCapture(this.active, "all");
+          await el.scrollIntoViewIfNeeded().catch(() => {});
+          const box = await el.boundingBox();
+          if (!box || !box.width || !box.height) throw new Error("the element has no visible box");
+          const [left, top] = await el.evaluate(() => [window.visualViewport.pageLeft, window.visualViewport.pageTop]);
+          await this.uiCapture(this.cur, "all");
           try {
-            const data = await el.screenshot({ encoding: "base64", type: "png" });
+            const data = await this.shoot(this.cur, { x: box.x + left, y: box.y + top, width: box.width, height: box.height }, true);
             return [{ type: "image", data, mimeType: "image/png" }];
           } finally {
-            await this.uiCapture(this.active, null);
+            await this.uiCapture(this.cur, null);
           }
         }
         if (T.pane) {
           // Side-by-side view: the pane tools act on, at its device size.
           const r = T.rect;
-          const data = await this.capture(this.active, { x: r.x, y: r.y, width: r.width, height: r.height, scale: 1 / T.s }, null);
+          const data = await this.capture(this.cur, { x: r.x, y: r.y, width: r.width, height: r.height, scale: 1 / T.s }, null);
           return [
             { type: "image", data, mimeType: "image/png" },
             { type: "text", text: `${fr.url()} — ${T.pane.label} pane ${T.pane.width}×${T.pane.height} of the side-by-side view (viewports:true captures every pane)` },
           ];
         }
-        const eff = this.effective;
+        const eff = own ? await this.ownSize(own) : this.effective;
         const css = this.cssSize(eff);
-        const scale = args.hiDpi ? 1 : 1 / (eff.dpr * (eff.zoom || 1));
+        const scale = args.hiDpi ? 1 : 1 / (eff.dpr || 1);
         let clip;
+        let shrunk = "";
         if (args.fullPage) {
           const dims = await page.evaluate(() => ({ w: document.documentElement.scrollWidth, h: Math.min(document.documentElement.scrollHeight, 8000) }));
           clip = { x: 0, y: 0, width: dims.w, height: dims.h, scale };
         } else {
-          const s = await page.evaluate(() => ({ x: scrollX, y: scrollY }));
-          clip = { x: s.x, y: s.y, width: css.width, height: css.height, scale };
+          const s = await page.evaluate(() => {
+            const v = window.visualViewport;
+            return { x: scrollX, y: scrollY, vx: v ? v.pageLeft : scrollX, vy: v ? v.pageTop : scrollY, vw: v ? v.width : 0, vh: v ? v.height : 0, vs: v ? v.scale : 1 };
+          });
+          // A mobile page laid out wider than the device (no viewport meta) is
+          // shown scaled down: the picture is what the device shows.
+          if (eff.mobile && s.vw && Math.abs(s.vs - 1) > 0.01) {
+            clip = { x: s.vx, y: s.vy, width: s.vw, height: s.vh, scale: scale * s.vs };
+            shrunk = ` — the page is laid out ${Math.round(s.vw)}px wide and shown at ${Math.round(s.vs * 100)}%, as a phone does without a viewport meta tag`;
+          } else clip = { x: s.x, y: s.y, width: css.width, height: css.height, scale };
         }
-        await this.uiCapture(this.active, "all");
+        await this.uiCapture(this.cur, "all");
         let data;
         try {
-          data = await page.screenshot({ encoding: "base64", type: "png", clip, captureBeyondViewport: !!args.fullPage });
+          data = await this.shoot(this.cur, clip, !!args.fullPage);
         } finally {
-          await this.uiCapture(this.active, null);
+          await this.uiCapture(this.cur, null);
         }
         return [
           { type: "image", data, mimeType: "image/png" },
-          { type: "text", text: `${page.url()} — viewport ${css.width}×${css.height}${eff.mobile ? " (mobile)" : ""}` },
+          { type: "text", text: `${page.url()} — viewport ${css.width}×${css.height}${eff.mobile ? " (mobile)" : ""}${shrunk}` },
         ];
       }
 
       case "click": {
-        const loc = await this.locate(args, T);
-        this.broadcast({ t: "agent", kind: "click", x: loc.x * (this.pageScale || 1), y: loc.y * (this.pageScale || 1) });
-        const at = toTab(loc.x, loc.y);
-        await page.mouse.click(at.x, at.y, { button: args.button || "left", count: args.double ? 2 : 1 });
+        const loc = await this.pastToolbar(page, async rest => {
+          const loc = await this.locate(args, T);
+          this.agentAt("click", loc, T);
+          const at = toTab(loc.x, loc.y);
+          rest(at);
+          await page.mouse.click(at.x, at.y, { button: args.button || "left", count: args.double ? 2 : 1 });
+          return loc;
+        });
         const nav = await this.settle(prevUrl);
         const warn = loc.covered ? `\nWarning: the element was covered by <${loc.covered}> at that point; the click may have hit it instead.` : "";
-        const chooser = this.active && this.active.pendingChooser && this.active.pendingChooser.at > startedAt ? "\nA file chooser opened: call browser_upload with the file path(s)." : "";
+        const chooser = this.cur && this.cur.pendingChooser && this.cur.pendingChooser.at > startedAt ? "\nA file chooser opened: call browser_upload with the file path(s)." : "";
         return text(`${paneNote}${chooser ? chooser.trim() + "\n" : ""}Clicked ${loc.tag}${loc.label ? ` "${loc.label}"` : ""} at (${Math.round(loc.x)}, ${Math.round(loc.y)}).${warn}${nav}${this.newErrorsSince(seq)}`);
       }
 
       case "hover": {
-        const loc = await this.locate(args, T);
-        this.broadcast({ t: "agent", kind: "hover", x: loc.x * (this.pageScale || 1), y: loc.y * (this.pageScale || 1) });
-        const at = toTab(loc.x, loc.y);
-        await page.mouse.move(at.x, at.y, { steps: 4 });
+        const loc = await this.pastToolbar(page, async rest => {
+          const loc = await this.locate(args, T);
+          this.agentAt("hover", loc, T);
+          const at = toTab(loc.x, loc.y);
+          rest(at);
+          await page.mouse.move(at.x, at.y, { steps: 4 });
+          return loc;
+        });
         await sleep(200);
         return text(`Hovering ${loc.tag}${loc.label ? ` "${loc.label}"` : ""} at (${Math.round(loc.x)}, ${Math.round(loc.y)}).`);
       }
 
       case "type": {
         if (args.ref || args.selector || args.text_match) {
-          const loc = await this.locate({ ref: args.ref, selector: args.selector, text: args.text_match }, T);
-          this.broadcast({ t: "agent", kind: "click", x: loc.x * (this.pageScale || 1), y: loc.y * (this.pageScale || 1) });
-          const at = toTab(loc.x, loc.y);
-          await page.mouse.click(at.x, at.y);
+          await this.pastToolbar(page, async rest => {
+            const loc = await this.locate({ ref: args.ref, selector: args.selector, text: args.text_match }, T);
+            this.agentAt("click", loc, T);
+            const at = toTab(loc.x, loc.y);
+            rest(at);
+            await page.mouse.click(at.x, at.y);
+          });
         }
         if (args.clear) {
           await fr.evaluate(() => {
@@ -4510,7 +4023,7 @@ class Engine {
           });
           await page.keyboard.press("Backspace");
         }
-        this.broadcast({ t: "agent", kind: "type" });
+        this.agentAt("type");
         await page.keyboard.type(String(args.text ?? ""), { delay: args.slowly ? 40 : 0 });
         if (args.submit) await page.keyboard.press("Enter");
         const nav = await this.settle(prevUrl);
@@ -4538,33 +4051,71 @@ class Engine {
           if (!args.dy && !args.dx) return text(`Scrolled ${loc.tag} into view.`);
         }
         const at = toTab(x, y);
-        await page.mouse.move(at.x, at.y);
-        await page.mouse.wheel({ deltaX: (args.dx || 0) * T.s, deltaY: (args.dy ?? 600) * T.s });
+        this.agentAt("scroll", { x, y }, T);
+        await this.pastToolbar(page, async rest => {
+          rest(at);
+          await page.mouse.move(at.x, at.y);
+          await page.mouse.wheel({ deltaX: (args.dx || 0) * T.s, deltaY: (args.dy ?? 600) * T.s });
+        });
         await sleep(350);
         const pos = await fr.evaluate(() => `${Math.round(scrollX)},${Math.round(scrollY)} of ${document.documentElement.scrollWidth}×${document.documentElement.scrollHeight}`);
         return text(`Scrolled. Window scroll: ${pos}`);
       }
 
       case "wait": {
-        const timeout = args.timeout || 10000;
-        if (args.text) {
-          await fr.waitForFunction(t => document.body && document.body.innerText.includes(t), { timeout, polling: 200 }, args.text);
-          return text(`Text "${args.text}" is present.`);
+        // Agents often call this before they have seen its schema and guess the
+        // argument names: an argument it doesn't have is an error, never a silent
+        // one-second wait.
+        const unknown = Object.keys(args).filter(k => !WAIT_ARGS.includes(k));
+        if (unknown.length) throw new Error(`browser_wait has no argument ${unknown.map(k => `"${k}"`).join(", ")}. It takes: ${WAIT_ARGS.join(", ")}.`);
+        const secs = ms => `${Math.round(ms / 100) / 10} s`;
+        const kind = ["text", "selector", "textGone", "expression"].find(k => args[k] != null && args[k] !== "");
+        if (!kind) {
+          const asked = Number(args.ms) || 1000;
+          await sleep(Math.min(asked, WAIT_FIXED_MAX));
+          const waited = Date.now() - startedAt;
+          if (asked <= WAIT_FIXED_MAX) return text(`Waited ${secs(waited)}.`);
+          return text(`Waited ${secs(waited)}, not the ${secs(asked)} asked for: a fixed wait is at most ${WAIT_FIXED_MAX / 1000} seconds. To wait for something to finish, pass text, selector or expression with a timeout.`);
         }
-        if (args.selector) {
-          await fr.waitForSelector(args.selector, { timeout, visible: true });
-          return text(`Selector ${args.selector} is visible.`);
+        const asked = Number(args.timeout) || 10000;
+        const timeout = Math.min(asked, WAIT_MAX);
+        const what = kind === "text" ? `Text "${args.text}"` : kind === "textGone" ? `Text "${args.textGone}"` : kind === "selector" ? `Selector ${args.selector}` : `Expression ${String(args.expression).replace(/\s+/g, " ").slice(0, 120)}`;
+        const want = kind === "text" ? "to be present" : kind === "textGone" ? "to be gone" : kind === "selector" ? "to be visible" : "to be truthy";
+        // Polled from here, one short call each time: a single call that waits in
+        // the page is cut off by the 60-second protocol timeout, and dies with the
+        // document when the page navigates.
+        let frame = fr;
+        let last = "";
+        for (;;) {
+          const left = startedAt + timeout - Date.now();
+          let r = null;
+          let timer = null;
+          try {
+            // An expression that awaits something of its own must not hold the wait past its timeout.
+            const slow = new Promise(res => (timer = setTimeout(() => res({ slow: true }), Math.max(left, 1000))));
+            r = await Promise.race([frame.evaluate(waitProbe, kind, String(args[kind])), slow]);
+            clearTimeout(timer);
+          } catch (e) {
+            clearTimeout(timer);
+            // The page is navigating or the pane was replaced: look again in the frame that is there now.
+            last = `the page could not be read (${e.message.split("\n")[0]})`;
+            const now = T ? await this.toolTarget().catch(() => null) : null;
+            frame = now ? now.frame : page.mainFrame();
+          }
+          if (r && r.fatal) throw new Error(r.fatal);
+          if (r && r.ok) return text(`${paneNote}${what} is ${want.slice(6)} (after ${secs(Date.now() - startedAt)}).`);
+          if (r && r.slow) last = "the expression itself did not finish";
+          else if (r && r.threw) last = `the expression threw: ${r.threw}`;
+          else if (r) last = "";
+          if (Date.now() - startedAt >= timeout) break;
+          await sleep(200);
         }
-        if (args.textGone) {
-          await fr.waitForFunction(t => !document.body || !document.body.innerText.includes(t), { timeout, polling: 200 }, args.textGone);
-          return text(`Text "${args.textGone}" is gone.`);
-        }
-        await sleep(Math.min(args.ms || 1000, 30000));
-        return text(`Waited ${args.ms || 1000}ms.`);
+        throw new Error(`Waited ${secs(Date.now() - startedAt)} for ${what.charAt(0).toLowerCase() + what.slice(1)} ${want}, and it was not${last ? ` (at the last check ${last})` : ""}. ${asked > WAIT_MAX ? `The timeout is at most ${WAIT_MAX / 1000} seconds: call again to keep waiting.` : "Pass a larger timeout (ms) if it needs longer."}`);
       }
 
       case "evaluate": {
-        const result = await fr.evaluate(
+        const result = await fr
+          .evaluate(
           // eslint-disable-next-line no-new-func
           async src => {
             let fn;
@@ -4582,7 +4133,13 @@ class Engine {
             }
           },
           String(args.expression)
-        );
+          )
+          .catch(e => {
+            // Puppeteer's own message ("Runtime.callFunctionOn timed out. Increase the
+            // 'protocolTimeout' setting…") tells an agent nothing it can act on.
+            if (!/timed out|protocolTimeout/i.test(e.message) || Date.now() - startedAt < PROTOCOL_TIMEOUT - 5000) throw e;
+            throw new Error(`The script did not finish within ${PROTOCOL_TIMEOUT / 1000} seconds, so browser_evaluate stopped waiting for it. It may still be running in the page. For long work, start it without awaiting it and keep the outcome on window (for example window.__job = run().then(r => (window.__result = r))), then wait with browser_wait({ expression: "window.__result !== undefined", timeout }) and read window.__result with another browser_evaluate.`);
+          });
         return text(paneNote + String(result).slice(0, 30000));
       }
 
@@ -4607,8 +4164,9 @@ class Engine {
       case "console": {
         const types = args.types && args.types.length ? new Set(args.types) : null;
         const since = args.sinceSeq || 0;
-        const rows = this.logs.filter(l => l.seq > since && (!types || types.has(l.type))).slice(-(args.limit || 80));
-        if (args.clear) this.logs = [];
+        const mine = this.myLogs();
+        const rows = mine.filter(l => l.seq > since && (!types || types.has(l.type))).slice(-(args.limit || 80));
+        if (args.clear) this.logs = mine.length === this.logs.length ? [] : this.logs.filter(l => !mine.includes(l));
         // Stack frames of errors point into generated code: show the source lines.
         const mapped = new Map();
         await Promise.all(
@@ -4624,7 +4182,7 @@ class Engine {
       }
 
       case "picked": {
-        if (!this.picks.length) return text("Nothing picked or sent yet. Ask the user to press the crosshair button in the Claude Browser panel and click an element.");
+        if (!this.picks.length) return text("Nothing picked or sent yet. Ask the user to press the crosshair button in the browser window's toolbar and click an element.");
         const n = Math.min(args.count || 1, this.picks.length);
         const out = [];
         this.picks.slice(0, n).forEach((p, i) => {
@@ -4641,36 +4199,104 @@ class Engine {
         return this.verifyTool(args, T);
 
       case "viewport": {
+        // A size sweep (the toolbar's) owns the tab's size while it runs: asking
+        // for a size ends it, never answers "fixed" while the page keeps changing.
+        const swept = this.cur && this.cur.sweep && (args.reset || (args.width && args.height)) ? "\n(A size sweep was running in this tab; it was stopped.)" : "";
+        if (swept) await this.stopSweep(this.cur);
+        if (own) {
+          if (args.sizes || args.multi !== undefined) throw new Error("The side-by-side view lives in the shared tab, which another Claude session is using. In this session's own tab set one size (width, height, mobile), or call browser_screenshot with viewports:true for a picture at each device size.");
+          if (args.reset) await this.setOwnViewport(own, null);
+          else if (args.width && args.height) await this.setOwnViewport(own, { width: args.width, height: args.height, mobile: !!args.mobile });
+          if (!own.ownVp) await sleep(300);
+          const e = await this.ownSize(own);
+          return text(`Viewport of this session's tab: ${e.width}×${e.height} @${e.dpr}x${e.mobile ? " mobile" : ""}${own.ownVp ? " (fixed)" : " (fits the window)"}${swept}`);
+        }
         if (args.sizes && typeof args.sizes === "object") {
           for (const [key, size] of Object.entries(args.sizes)) await this.setMultiSize(key, size);
           if (args.multi === undefined) return text(`Side-by-side sizes: ${DEVICE_ORDER.map(k => this.device(k)).map(d => `${d.label} ${d.width}×${d.height}`).join(", ")}.${this.multi ? "" : " (The view is off; multi:true turns it on.)"}`);
         }
         if (args.multi !== undefined) {
           await this.setMulti(args.multi ? (Array.isArray(args.multi) ? args.multi : DEVICE_ORDER) : null);
-          if (this.multi && WINDOW_MODE) return text(`Side-by-side view on, in the tab itself: ${this.multiState().panes.map(p => `${p.label} ${p.width}×${p.height}`).join(", ")}. Every other tool acts on the ${this.device(this.primaryKey()).label} pane. browser_screenshot with viewports:true captures all of them.`);
-          if (this.multi) return text(`Side-by-side view on: ${this.multiState().panes.map(p => `${p.label} ${p.width}×${p.height}`).join(", ")}. The shared tab (the one every other tool acts on) is the first one listed. browser_screenshot with viewports:true captures all of them.`);
+          if (this.multi) return text(`Side-by-side view on, in the tab itself: ${this.multiState().panes.map(p => `${p.label} ${p.width}×${p.height}`).join(", ")}. Every other tool acts on the ${this.device(this.primaryKey()).label} pane. browser_screenshot with viewports:true captures all of them.`);
           return text("Side-by-side view off.");
         }
         if (this.multi && (args.reset || (args.width && args.height))) await this.setMulti(null);
         if (args.reset) this.override = null;
         else if (args.width && args.height) this.override = { width: args.width, height: args.height, mobile: !!args.mobile };
+        // Set it again even when the engine believes it is set: Chrome may have dropped it.
+        if (this.active) this.active.viewportKey = null;
         await this.applyViewport();
+        if (!this.override) {
+          // Back to the window's own size: measured once the page has it.
+          await sleep(300);
+          await this.measureWindow();
+        }
         const e = this.effective;
-        return text(`Viewport: ${e.width}×${e.height} @${e.dpr}x${e.mobile ? " mobile" : ""}${this.override ? " (fixed)" : " (fits the panel)"}`);
+        return text(`Viewport: ${e.width}×${e.height} @${e.dpr}x${e.mobile ? " mobile" : ""}${this.override ? " (fixed)" : " (fits the window)"}${swept}`);
       }
 
       case "tabs": {
         const action = args.action || "list";
-        if (action === "new") await this.newTab(args.url || null);
-        else if (action === "switch" || action === "close") {
+        const s = this.ctxSession();
+        const mine = t => !!s && t.owner === s.id;
+        const others = t => !!t.owner && !mine(t);
+        // Another session works in the shared tab: this one keeps to tabs of its own.
+        const apart = () => !!s && (!!s.tab || this.sharedBusyFor(s));
+        const where = t => `[${this.tabs.indexOf(t)}]`;
+        if (action === "new") {
+          if (apart()) await this.ownTab(s, args.url || "");
+          else {
+            await this.newTab(args.url || null);
+            if (s) this.holdShared(s);
+          }
+        } else if (action === "switch" || action === "close") {
           const tab = this.tabByRef(args.index ?? args.id);
           if (!tab) throw new Error(`No tab ${args.index ?? args.id}`);
-          if (action === "switch") await this.activate(tab);
-          else await this.closeTab(tab);
+          if (others(tab)) throw new Error(`Tab ${where(tab)} is in use by another Claude session: leave it alone. For a tab of your own call browser_tabs with action "new" (and a url).`);
+          if (!mine(tab) && s && this.sharedBusyFor(s)) {
+            throw new Error(
+              tab === this.active
+                ? `Tab ${where(tab)} is the shared tab and another Claude session is working in it: leave it alone. Work in your own tab; for another one call browser_tabs with action "new" (and a url).`
+                : `Tab ${where(tab)} is not one of this session's tabs. While another Claude session uses the shared tab, keep to your own: open that page with browser_tabs action "new" and its url.`
+            );
+          }
+          if (action === "switch") {
+            if (mine(tab)) s.tab = tab;
+            else {
+              // Nobody else is in the shared tab: this session works there (again).
+              await this.activate(tab);
+              if (s) {
+                s.tab = null;
+                this.holdShared(s);
+              }
+            }
+          } else await this.closeTab(tab);
           await sleep(200);
         }
         if (action !== "list") await sleep(300);
-        return text(this.tabList().map((t, i) => `${t.active ? "▶" : " "} [${i}] ${t.title}${t.title !== t.url ? `  — ${t.url}` : ""}`).join("\n"));
+        const at = this.cur;
+        const tag = t =>
+          others(t)
+            ? "   (in use by another Claude session: leave it alone)"
+            : t === this.active && s && this.sharedBusyFor(s)
+              ? "   (the shared tab: another Claude session is working in it, leave it alone)"
+              : mine(t)
+                ? "   (this session's own tab)"
+                : "";
+        if (s && (this.tabs.some(others) || this.tabs.some(mine) || this.sharedBusyFor(s))) {
+          const ownNote =
+            at && mine(at)
+              ? "\n▶ is this session's own tab: a background tab of the user's browser window that runs as if it were in view. Every tool works on it as usual and nothing here disturbs the user or the other Claude sessions."
+              : this.sharedBusyFor(s)
+                ? "\nThis session has no tab yet: its next tool call opens one of its own (or call this tool with action \"new\" and a url)."
+                : "";
+          return text(this.tabs.map((t, i) => `${t === at && (mine(t) || !this.sharedBusyFor(s)) ? "▶" : " "} [${i}] ${isStartUrl(t.nav.url) ? "New Tab" : t.nav.title || t.nav.url || "New Tab"}${t.nav.url && t.nav.title && t.nav.title !== t.nav.url ? `  — ${t.nav.url}` : ""}${tag(t)}`).join("\n") + ownNote);
+        }
+        const bgNote =
+          this.active && this.active.bg
+            ? "\n▶ is a background tab: the user was in another app, so it was not brought in front of them. Every tool works on it as usual; the tab their browser window shows has a notice with a Show button. To work in the tab they see instead, switch to it."
+            : "";
+        return text(this.tabList().map((t, i) => `${t.active ? "▶" : " "} [${i}] ${t.title}${t.title !== t.url ? `  — ${t.url}` : ""}`).join("\n") + bgNote);
       }
 
       case "upload": {
@@ -4685,7 +4311,7 @@ class Engine {
           if (!isFile) throw new Error("That element is not an <input type=file>; click the upload control instead and then call browser_upload with just paths.");
           await el.uploadFile(...paths);
         } else {
-          await this.setFiles(this.active, paths);
+          await this.setFiles(this.cur, paths);
         }
         const nav = await this.settle(prevUrl);
         return text(`Attached ${paths.map(p => path.basename(p)).join(", ")}.${nav}${this.newErrorsSince(seq)}`);
@@ -4723,10 +4349,10 @@ class Engine {
 
       case "status": {
         await this.refreshNav();
-        const e = this.effective;
+        const e = own ? await this.ownSize(own) : this.effective;
         const b = this.browserInfo;
         return text(
-          `Engine: ${VERSION}  Browser: ${b ? (b.kind === "cursor" ? `Cursor's Browser Tab (${b.version || ""}, port ${CURSOR_PORT})` : `${b.kind === "managed" ? "own Chromium" : b.kind === "system" ? "installed browser" : "custom"} ${b.version || ""} (${b.executablePath})`) : "not running"}\nURL: ${this.nav.url}${this.active && this.active.failedUrl ? "  (failed to load)" : ""}\nTitle: ${this.nav.title}\nPage responding: ${this.active && this.active.hung ? "NO — call browser_restart, or browser_navigate with action reload" : "yes"}\nViewport: ${e.width}×${e.height} @${e.dpr}x${e.mobile ? " mobile" : ""}${e.zoom && e.zoom !== 1 ? ` zoom ${Math.round(e.zoom * 100)}%` : ""}\nTabs: ${this.tabs.length} (active ${this.tabs.indexOf(this.active)})\nCamera: ${this.active && this.active.media && this.active.media.camera ? "in use" : "off"}  Mic: ${this.active && this.active.media && this.active.media.mic ? "in use" : "off"}\nViewers connected: ${this.clients.size}\nPicks stored: ${this.picks.length}`
+          `Engine: ${VERSION}  Browser: ${b ? `${b.kind === "managed" ? "own Chromium" : b.kind === "system" ? "installed browser" : "custom"} ${b.version || ""} (${b.executablePath})` : "not running"}\nURL: ${this.nav.url}${this.active && this.active.failedUrl ? "  (failed to load)" : ""}\nTitle: ${this.nav.title}\nPage responding: ${this.active && this.active.hung ? "NO — call browser_restart, or browser_navigate with action reload" : "yes"}\nViewport: ${e.width}×${e.height} @${e.dpr}x${e.mobile ? " mobile" : ""}\nTabs: ${this.tabs.length} (active ${this.tabs.indexOf(this.active)})\nEditor windows connected: ${this.clients.size}\nPicks stored: ${this.picks.length}${this.sessionsNote()}`
         );
       }
     }
@@ -4752,47 +4378,6 @@ const server = http.createServer(async (req, res) => {
     // Same-origin only (no CORS headers): other pages cannot read this.
     return json(200, { servers: await localServers(engine.chromePort).catch(() => []), recent: history.top(9) });
   }
-  if (req.method === "GET" && url.pathname.startsWith("/panel/")) {
-    // The viewer, usable from any browser: /panel/panel.html?token=…
-    const name = path.basename(url.pathname);
-    const types = { ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml" };
-    const file = path.join(MEDIA_DIR, name);
-    if (!types[path.extname(name)] || !fs.existsSync(file)) return json(404, { error: "not found" });
-    res.writeHead(200, { "content-type": types[path.extname(name)], "cache-control": "no-store" });
-    return res.end(fs.readFileSync(file));
-  }
-  if (req.method === "GET" && url.pathname.startsWith("/devtools/")) {
-    // Static DevTools frontend files from Chrome (no secrets in them).
-    if (url.pathname === "/devtools/__cb_prefs.js") {
-      // Runs before DevTools boots: its own screencast duplicates our view.
-      res.writeHead(200, { "content-type": "text/javascript" });
-      res.end(
-        `try{if(!localStorage.getItem("cb-prefs-v1")){localStorage.setItem("screencast-enabled","false");localStorage.setItem("cb-prefs-v1","1");}}catch(e){}`
-      );
-      return;
-    }
-    if (!engine.chromePort) return json(503, { error: "browser not running" });
-    if (url.pathname === "/devtools/inspector.html") {
-      http
-        .get({ host: "127.0.0.1", port: engine.chromePort, path: req.url }, r => {
-          let body = "";
-          r.setEncoding("utf8");
-          r.on("data", c => (body += c));
-          r.on("end", () => {
-            res.writeHead(r.statusCode || 502, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
-            res.end(body.replace('<script type="module"', '<script src="./__cb_prefs.js"></script>\n<script type="module"'));
-          });
-        })
-        .on("error", e => json(502, { error: e.message }));
-      return;
-    }
-    const up = http.get({ host: "127.0.0.1", port: engine.chromePort, path: req.url, headers: { accept: req.headers.accept || "*/*" } }, r => {
-      res.writeHead(r.statusCode || 502, { "content-type": r.headers["content-type"] || "application/octet-stream", "cache-control": "max-age=3600" });
-      r.pipe(res);
-    });
-    up.on("error", e => json(502, { error: e.message }));
-    return;
-  }
   if (req.headers["x-cb-token"] !== TOKEN) return json(401, { error: "bad token" });
 
   if (req.method === "POST" && url.pathname === "/api/tool") {
@@ -4800,13 +4385,26 @@ const server = http.createServer(async (req, res) => {
     req.on("data", c => (body += c));
     req.on("end", async () => {
       try {
-        const { name, args } = JSON.parse(body || "{}");
-        const content = await engine.tool(name, args || {});
+        const { name, args, session } = JSON.parse(body || "{}");
+        const content = await engine.tool(name, args || {}, typeof session === "string" ? session.slice(0, 80) : "");
         json(200, { content });
       } catch (e) {
         log("tool error", e.message);
         json(200, { content: [{ type: "text", text: `Error: ${e.message.split("\n")[0]}` }], isError: true });
       }
+    });
+    return;
+  }
+  if (req.method === "POST" && url.pathname === "/api/session-end") {
+    let body = "";
+    req.on("data", c => (body += c));
+    req.on("end", () => {
+      let id = "";
+      try {
+        id = String(JSON.parse(body || "{}").session || "");
+      } catch {}
+      json(200, { ok: true });
+      if (id) engine.endSession(id).catch(e => log("session end", e.message));
     });
     return;
   }
@@ -4819,83 +4417,15 @@ const server = http.createServer(async (req, res) => {
 });
 
 const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 * 1024 });
-const cdpWss = new WebSocketServer({ noServer: true, maxPayload: 256 * 1024 * 1024, perMessageDeflate: false });
-const WebSocket = require("ws");
-
-const DEVTOOLS_BLOCKED = new Set([
-  "Emulation.clearDeviceMetricsOverride",
-  "Emulation.setDeviceMetricsOverride",
-  "Emulation.setVisibleSize",
-  "Emulation.resetPageScaleFactor",
-  "Emulation.setPageScaleFactor",
-]);
-
-// Open DevTools connections per target, so the engine can speak as DevTools.
-const devtoolsUpstreams = new Map();
-
-function proxyCdp(client, targetId) {
-  const upstream = new WebSocket(`ws://127.0.0.1:${engine.chromePort}/devtools/page/${targetId}`, { perMessageDeflate: false, maxPayload: 256 * 1024 * 1024 });
-  if (!devtoolsUpstreams.has(targetId)) devtoolsUpstreams.set(targetId, new Set());
-  devtoolsUpstreams.get(targetId).add(upstream);
-  const queue = [];
-  upstream.on("open", () => {
-    for (const [d, b] of queue) upstream.send(d, { binary: b });
-    queue.length = 0;
-  });
-  upstream.on("message", (d, b) => {
-    // Replies to the engine's own requests are not DevTools' business.
-    if (!b && d.length < 4096 && d.toString().startsWith('{"id":9000')) return;
-    if (client.readyState === 1) client.send(d, { binary: b });
-  });
-  client.on("message", (d, b) => {
-    // DevTools resets device metrics when it attaches (and on tab switches the
-    // panel re-attaches it), which drops the panel-sized viewport back to the
-    // window size. The panel owns the viewport: answer those calls ourselves.
-    if (!b) {
-      try {
-        const msg = JSON.parse(d.toString());
-        if (msg && DEVTOOLS_BLOCKED.has(msg.method)) {
-          log("devtools: ignored", msg.method);
-          const reply = { id: msg.id, result: {} };
-          if (msg.sessionId) reply.sessionId = msg.sessionId;
-          if (client.readyState === 1) client.send(JSON.stringify(reply));
-          return;
-        }
-      } catch {}
-    }
-    if (upstream.readyState === 1) upstream.send(d, { binary: b });
-    else queue.push([d, b]);
-  });
-  const close = () => {
-    const set = devtoolsUpstreams.get(targetId);
-    if (set) set.delete(upstream);
-    try { client.close(); } catch {}
-    try { upstream.close(); } catch {}
-  };
-  upstream.on("close", close);
-  upstream.on("error", e => { log("devtools proxy", e.message); close(); });
-  client.on("close", close);
-  client.on("error", close);
-}
 
 server.on("upgrade", (req, socket, head) => {
   const url = new URL(req.url, "http://localhost");
-  const cdpMatch = /^\/cdp\/([^/]+)\/([^/]+)$/.exec(url.pathname);
-  if (cdpMatch) {
-    if (cdpMatch[1] !== TOKEN || !engine.chromePort) {
-      socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
-      socket.destroy();
-      return;
-    }
-    cdpWss.handleUpgrade(req, socket, head, client => proxyCdp(client, cdpMatch[2]));
-    return;
-  }
   if (url.pathname !== "/ws" || url.searchParams.get("token") !== TOKEN) {
     socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
     socket.destroy();
     return;
   }
-  wss.handleUpgrade(req, socket, head, ws => engine.addClient(ws, url.searchParams.get("role")));
+  wss.handleUpgrade(req, socket, head, ws => engine.addClient(ws));
 });
 
 let shuttingDown = false;
@@ -4908,8 +4438,7 @@ async function shutdown() {
     fs.rmSync(PID_FILE, { force: true });
   } catch {}
   try {
-    // In Cursor mode, close() would quit Cursor: only let go of it.
-    if (engine.browser) await withTimeout(CURSOR_MODE ? engine.browser.disconnect() : engine.browser.close(), 4000, "close");
+    if (engine.browser) await withTimeout(engine.browser.close(), 4000, "close");
   } catch {}
   engine.killChrome();
   process.exit(0);

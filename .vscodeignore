@@ -8,3 +8,4 @@ ship.sh
 HANDOFF.md
 .github/**
 *.vsix
+dev/**

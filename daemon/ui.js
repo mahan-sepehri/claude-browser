@@ -6,7 +6,7 @@
 // Talks to the engine through the exposed binding `__cbEmit(json)`, which
 // returns the engine's answer.
 (() => {
-  if (!window.__cbWindowMode || window.__cbUi) return;
+  if (window.__cbUi) return;
   try {
     if (window.top !== window) return;
   } catch {
@@ -62,6 +62,7 @@
     .sbar .pm { font: 600 15px/1 -apple-system, sans-serif; }
     .sbar .b[disabled] { opacity: .35; pointer-events: none; }
     .bar.hidden, .root.capture .sbar, .root.capture .mlayer, .root.capture .bar, .root.capture .pop, .root.capture .abar, .root.capture .toast, .root.capture-all .layer { visibility: hidden !important; }
+    .root.aside, .root.aside * { pointer-events: none !important; }
     button { all: unset; box-sizing: border-box; cursor: default; }
     .b { position: relative; width: 30px; height: 30px; display: inline-flex; align-items: center; justify-content: center; border-radius: 7px; color: #d4d4d8; }
     .b:hover { background: #333337; color: #fff; }
@@ -98,6 +99,27 @@
     .erow.act:hover { background: #d97757; color: #fff; }
     .toast { position: fixed; max-width: min(520px, calc(100vw - 24px)); padding: 7px 12px; background: #2b2b2e; color: #fff; border: 1px solid #3a3a3d; border-radius: 8px; box-shadow: 0 6px 20px rgba(0,0,0,.4); opacity: 0; transform: translateY(4px); transition: opacity .15s, transform .15s; pointer-events: none; }
     .toast.show { opacity: 1; transform: none; }
+    .acur { position: fixed; left: 0; top: 0; pointer-events: none; opacity: 0; transition: opacity .3s, transform .18s cubic-bezier(.2,.7,.3,1); will-change: transform; }
+    .acur.on { opacity: 1; }
+    .acur svg { position: absolute; left: -4px; top: -3px; width: 30px; height: 30px; overflow: visible; filter: drop-shadow(0 1px 2px rgba(0,0,0,.45)); }
+    .acur .tag { position: absolute; left: 19px; top: 22px; padding: 1px 6px 2px; background: #d97757; color: #fff; border-radius: 6px; font-size: 10.5px; font-weight: 600; white-space: nowrap; box-shadow: 0 1px 3px rgba(0,0,0,.35); }
+    .acur .ring { position: absolute; left: -11px; top: -11px; width: 22px; height: 22px; border-radius: 50%; border: 2px solid #d97757; opacity: 0; }
+    .acur.click .ring { animation: cb-ring .5s ease-out; }
+    @keyframes cb-ring { from { transform: scale(.35); opacity: .95; } to { transform: scale(1.9); opacity: 0; } }
+    .away { position: fixed; left: 50%; top: 10px; transform: translateX(-50%); display: none; align-items: center; gap: 6px; max-width: calc(100vw - 24px); padding: 4px 4px 4px 12px; background: #202022; border: 1px solid #3a3a3d; border-radius: 999px; box-shadow: 0 6px 24px rgba(0,0,0,.35), 0 1px 3px rgba(0,0,0,.3); pointer-events: auto; user-select: none; -webkit-user-select: none; white-space: nowrap; }
+    .away.show { display: flex; }
+    .away.own { padding-right: 12px; }
+    .away.own button { display: none; }
+    .away.docked { top: 48px; }
+    .away .pulse { flex: none; width: 7px; height: 7px; border-radius: 50%; background: #d97757; animation: cb-pulse 1.6s ease-in-out infinite; }
+    @keyframes cb-pulse { 50% { opacity: .35; } }
+    .away .txt { min-width: 0; overflow: hidden; text-overflow: ellipsis; color: #ececec; }
+    .away .txt b { font-weight: 600; color: #fff; }
+    .away button { all: unset; flex: none; padding: 4px 10px; border-radius: 999px; color: #ececec; cursor: pointer; }
+    .away button:hover { background: #343437; }
+    .away button.go { background: #d97757; color: #fff; font-weight: 600; }
+    .away button.go:hover { background: #e2876a; }
+    .root.capture .acur, .root.capture .away { visibility: hidden !important; }
     .layer { position: fixed; inset: 0; pointer-events: auto; cursor: crosshair; }
     .layer svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
     .abar { position: fixed; display: flex; align-items: center; gap: 6px; padding: 5px; background: #202022; border: 1px solid #3a3a3d; border-radius: 10px; box-shadow: 0 6px 24px rgba(0,0,0,.4); pointer-events: auto; width: min(760px, calc(100vw - 24px)); }
@@ -135,6 +157,8 @@
   let dot = null;
   let pop = null;
   let toastEl = null;
+  let awayEl = null;
+  let acur = null; // Claude's pointer
   let sbar = null;
   const sw = {}; // width sweep controls
   const SPEEDS = [0.25, 0.5, 1, 2, 4];
@@ -217,8 +241,7 @@
       else if (r) toast(r.copied ? "Screenshot copied — paste it into the Claude prompt" : `Screenshot saved: ${r.path}`);
     });
     btns.more = button("more", "More: reload, device size, appearance, clear site data, restart…", b => toggleMenu(b));
-    // Cursor mode: its browser toolbar has the DevTools button; ours can't open it there.
-    bar.append(btns.pick, btns.annotate, btns.multi, ...(docked() ? [] : [btns.measure, btns.fill, btns.sweep]), btns.phone, el("span", "sep"), btns.errors, ...(window.__cbCursorMode ? [] : [btns.devtools]), btns.shot, btns.more);
+    bar.append(btns.pick, btns.annotate, btns.multi, ...(docked() ? [] : [btns.measure, btns.fill, btns.sweep]), btns.phone, el("span", "sep"), btns.errors, btns.devtools, btns.shot, btns.more);
     dot = el("button", "collapsed", ICONS.dot);
     dot.title = "Show the Claude Browser toolbar";
     dot.onclick = e => {
@@ -226,9 +249,24 @@
       setCollapsed(false);
     };
     toastEl = el("div", "toast");
+    // Shown while Claude works in another (background) tab than this one.
+    awayEl = el("div", "away" + (docked() ? " docked" : ""), '<i class="pulse"></i><span class="txt"></span>');
+    const awayBtn = (label, cls, title, a) => {
+      const b = el("button", cls);
+      b.textContent = label;
+      b.title = title;
+      b.onclick = e => {
+        e.stopPropagation();
+        send({ a });
+      };
+      awayEl.append(b);
+    };
+    awayBtn("Show", "go", "Bring Claude's tab in view", "showAgentTab");
+    awayBtn("Work here", "", "Claude continues in this tab instead", "workHere");
+    acur = null;
     buildSweep();
     mlayer = el("div", "mlayer");
-    root.append(mlayer, bar, sbar, dot, toastEl);
+    root.append(mlayer, bar, sbar, dot, toastEl, awayEl);
     render();
     place();
   }
@@ -246,6 +284,26 @@
     btns.errors.classList.toggle("show", n > 0);
     btns.errors.textContent = n > 99 ? "99+" : String(n);
     btns.errors.title = `${n} error${n === 1 ? "" : "s"} on this page — click to send to Claude`;
+    if (awayEl) {
+      // A Claude chat has this tab to itself (several chats at once), or Claude
+      // works in a background tab while this one is in view.
+      const owned = state.owned || "";
+      awayEl.classList.toggle("show", !!(owned || state.away));
+      awayEl.classList.toggle("own", !!owned);
+      const txt = awayEl.querySelector(".txt");
+      const b = document.createElement("b");
+      if (owned) {
+        txt.textContent = "";
+        b.textContent = owned;
+        txt.append(b, " is working in this tab");
+        txt.title = `${owned} works in this tab on its own, so it doesn't get in the way of the other chat. Your picks and marks here still reach Claude.`;
+      } else {
+        txt.textContent = "Claude is working in another tab: ";
+        b.textContent = state.away || "";
+        txt.append(b);
+        txt.title = state.away || "";
+      }
+    }
     const collapsed = !docked() && !!(state.prefs && state.prefs.collapsed);
     bar.classList.toggle("hidden", collapsed);
     dot.style.display = collapsed ? "flex" : "none";
@@ -743,7 +801,7 @@
     for (const r of m.requests) kids.push(row("req", `${r.status} ${r.method} ${r.url}`, "failed request — sent along with any error", () => sendErrors(null)));
     kids.push(msep());
     if (m.items.length > 1) kids.push(row("act", `Send all ${m.items.length} to Claude`, "", () => sendErrors(null)));
-    if (!window.__cbCursorMode) kids.push(row("act", "Open DevTools", "", () => send({ a: "devtools", open: true })));
+    kids.push(row("act", "Open DevTools", "", () => send({ a: "devtools", open: true })));
     openPop(btns.errors, kids, "errors");
   }
 
@@ -947,6 +1005,42 @@
     if (r && r.text) toast(r.text, 4500);
   }
 
+  // ---------- Claude's pointer ----------
+  // Claude clicks, types and scrolls through the browser's debugging
+  // interface, never with the real mouse: this draws where it is acting.
+  const CURSOR_SVG = '<svg viewBox="0 0 22 22"><path d="M3 2l14.5 6.9-6.3 1.9-2.3 6.2z" fill="#d97757" stroke="#fff" stroke-width="1.5" stroke-linejoin="round"/></svg>';
+  let acurTimer = null;
+  let acurPlaced = false;
+  function agent(kind, p) {
+    if (!root || !root.isConnected) return false;
+    if (!acur || !acur.isConnected) {
+      acur = el("div", "acur", `<i class="ring"></i>${CURSOR_SVG}<span class="tag">Claude</span>`);
+      root.append(acur);
+      acurPlaced = false;
+    }
+    if (p && Number.isFinite(p.x) && Number.isFinite(p.y)) {
+      // The first time it appears in place; after that it glides.
+      if (!acurPlaced) acur.style.transition = "opacity .3s";
+      acur.style.transform = `translate(${Math.round(p.x)}px, ${Math.round(p.y)}px)`;
+      if (!acurPlaced) {
+        void acur.offsetWidth;
+        acur.style.transition = "";
+        acurPlaced = true;
+      }
+    }
+    if (!acurPlaced) return false;
+    acur.querySelector(".tag").textContent = kind === "type" ? "Claude is typing" : "Claude";
+    acur.classList.add("on");
+    if (kind === "click") {
+      acur.classList.remove("click");
+      void acur.offsetWidth;
+      acur.classList.add("click");
+    }
+    clearTimeout(acurTimer);
+    acurTimer = setTimeout(() => acur && acur.classList.remove("on"), 2800);
+    return true;
+  }
+
   // Hides what must not be in a screenshot. "marks": everything but the
   // drawn marks; "all": everything. Resolves once the change is painted.
   function capture(mode) {
@@ -991,6 +1085,48 @@
     if (annot.on) setAnnotate(false);
   });
 
+  // ---------- out of the way of Claude's mouse ----------
+  // Claude's clicks, hovers and wheel go to the page, never to the toolbar:
+  // Claude cannot see it (screenshots leave it out), and a click of Claude's that
+  // landed on it once started a size sweep. Only the user's own pointer presses it.
+  // aside(true) lets pointer events through for one mouse action of Claude's;
+  // aside(false, x, y) ends that, unless Claude's pointer now rests on the toolbar
+  // at (x, y): then it stays out of the way, so the page keeps its hover, until
+  // the user's own pointer moves.
+  let asideTimer = 0;
+  let resting = false;
+  const setAside = on => root && root.classList.toggle("aside", on);
+  function overToolbar(x, y) {
+    if (!root) return false;
+    for (const e of root.querySelectorAll(".bar, .sbar, .pop, .abar, .collapsed, .away, .layer, .toast")) {
+      const cs = getComputedStyle(e);
+      if (cs.display === "none" || cs.visibility === "hidden") continue;
+      const r = e.getBoundingClientRect();
+      if (r.width && r.height && x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) return true;
+    }
+    return false;
+  }
+  function aside(on, x, y) {
+    clearTimeout(asideTimer);
+    resting = false;
+    if (on) {
+      setAside(true);
+      // Never left like this if the engine doesn't come back to end it.
+      asideTimer = setTimeout(() => aside(false), 5000);
+    } else if (typeof x === "number" && typeof y === "number" && overToolbar(x, y)) resting = true;
+    else setAside(false);
+    return true;
+  }
+  window.addEventListener(
+    "mousemove",
+    () => {
+      if (!resting) return;
+      resting = false;
+      setAside(false);
+    },
+    true
+  );
+
   // ---------- engine → toolbar ----------
   window.__cbUi = {
     state(s) {
@@ -1003,6 +1139,8 @@
     },
     toast,
     capture,
+    aside,
+    agent,
     annotate: on => setAnnotate(on === undefined ? !annot.on : !!on),
     raise: () => host && raise(),
   };
