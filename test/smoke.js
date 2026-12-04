@@ -99,9 +99,18 @@ function hasVisibleWindow(pid) {
 }
 
 function screenshotDesktop(name) {
-  if (process.platform !== "win32") return;
   const { execFileSync } = require("child_process");
   const file = path.join(ARTIFACTS, name);
+  if (process.platform === "darwin") {
+    try {
+      execFileSync("/usr/sbin/screencapture", ["-x", file], { timeout: 20000 });
+      console.log("  desktop screenshot:", file);
+    } catch (e) {
+      console.log("  desktop screenshot failed:", e.message.split("\n")[0]);
+    }
+    return;
+  }
+  if (process.platform !== "win32") return;
   const script = `Add-Type -AssemblyName System.Windows.Forms,System.Drawing; $b=[System.Windows.Forms.SystemInformation]::VirtualScreen; $bmp=New-Object System.Drawing.Bitmap $b.Width,$b.Height; $g=[System.Drawing.Graphics]::FromImage($bmp); $g.CopyFromScreen($b.Left,$b.Top,0,0,$bmp.Size); $bmp.Save($env:SHOT_FILE)`;
   try {
     execFileSync("powershell.exe", ["-NoProfile", "-Command", script], { env: { ...process.env, SHOT_FILE: file }, timeout: 20000, windowsHide: true });
@@ -195,6 +204,10 @@ main()
 
 async function finish(code) {
   site.close();
+  if (code) {
+    screenshotDesktop("desktop-failed.png");
+    console.log("  Chrome processes on the profile:", platform.findByCommandLine(PROFILE_FLAG).join(", ") || "none");
+  }
   try {
     await stopEngine(PORT);
   } catch {}

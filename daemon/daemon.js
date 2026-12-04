@@ -722,7 +722,10 @@ class Engine {
   }
 
   async launch() {
+    const t0 = Date.now();
+    const lap = what => log(`launch: ${what} (+${Date.now() - t0} ms)`);
     this.killChrome();
+    lap("old Chrome stopped");
     await sleep(300);
     try {
       fs.rmSync(path.join(PROFILE, "SingletonLock"), { force: true });
@@ -760,6 +763,7 @@ class Engine {
         args,
       });
     }
+    lap("connected to Chrome");
     this.browser = browser;
     this.pingFails = 0;
     try {
@@ -774,6 +778,7 @@ class Engine {
       if (tab && tab.devtoolsId) this.devtoolsAlive(tab).then(alive => !alive && this.pushUi(tab), () => {});
     });
     await this.setupDownloads();
+    lap("downloads set up");
 
     // Only a start the user asked for (the Open command, a restart from the
     // window itself) may put the window in front.
@@ -782,8 +787,10 @@ class Engine {
     const pages = await browser.pages();
     const page = pages[0] || (await this.openPage());
     for (const extra of pages.slice(1)) await extra.close().catch(() => {});
+    lap("first page open");
     const tab = await this.addTab(page);
     await this.activate(tab, { user: front });
+    lap("first tab ready");
 
     // Reopen what was open before (a crash, a restart, or the last run).
     const restore = this.restore || this.readSession();
@@ -1009,6 +1016,7 @@ class Engine {
         execFileSync("/usr/bin/defaults", ["write", "com.google.chrome.for.testing", "NSAppSleepDisabled", "-bool", "YES"], { stdio: "ignore", timeout: 3000 });
       } catch {}
     }
+    log("starting Chrome via LaunchServices");
     execFileSync("/usr/bin/open", [
       "-n",
       // -g: Chrome must not come to the front by itself. It also starts
@@ -1028,7 +1036,7 @@ class Engine {
       "--disable-backgrounding-occluded-windows",
       "--disable-renderer-backgrounding",
       ...args,
-    ]);
+    ], { timeout: 20000 });
     for (let i = 0; i < 150 && !fs.existsSync(portFile); i++) await sleep(100);
     if (!fs.existsSync(portFile)) throw new Error("Chrome did not report a DevTools port");
     const [port, wsPath] = fs.readFileSync(portFile, "utf8").trim().split("\n");
