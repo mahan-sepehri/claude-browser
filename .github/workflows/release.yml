@@ -5,7 +5,9 @@ name: release
 # VS Code Marketplace: Trusted Publishing (GitHub OIDC), no token. The policy on
 #   marketplace.visualstudio.com/manage/publishers/mahan-sepehri/trustedpublishing
 #   names this repo and this file (release.yml); renaming the file breaks it.
-# Open VSX: secret OVSX_PAT (open-vsx.org access token); skipped if not set.
+# Open VSX: the first version needs secret OVSX_PAT (open-vsx.org access token).
+#   After that, register this workflow under Settings > Trusted Publishers on
+#   open-vsx.org and delete the secret: the step then publishes over OIDC.
 
 on:
   push:
@@ -46,8 +48,12 @@ jobs:
       - name: Publish to Open VSX
         env:
           OVSX_PAT: ${{ secrets.OVSX_PAT }}
-        if: env.OVSX_PAT != ''
-        run: npx --yes ovsx@0 publish sidepick-*.vsix
+        run: |
+          if [ -n "$OVSX_PAT" ]; then
+            npx --yes ovsx@latest publish sidepick-*.vsix
+          else
+            npx --yes ovsx@latest publish --trusted-publishing sidepick-*.vsix
+          fi
 
       - name: GitHub release
         env:

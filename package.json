@@ -2,7 +2,7 @@
   "name": "sidepick",
   "displayName": "Sidepick",
   "description": "A shared browser for Claude Code: a live Chrome window next to VS Code and Cursor that you and Claude both see and drive. Pick elements into the prompt, verify changes after hot reload, measure, fill forms, test every screen size.",
-  "version": "0.35.1",
+  "version": "0.35.2",
   "publisher": "mahan-sepehri",
   "license": "MIT",
   "engines": {

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.35.2
+
+- First release on the VS Code Marketplace and Open VSX.
+
 ## 0.35.1
 
 - Works on Windows: Chrome's window comes to the front and fits small screens, dev servers are found, images copy to the clipboard.
