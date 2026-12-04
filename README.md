@@ -229,7 +229,7 @@ Playwright-style MCP servers drive a browser you usually don't watch, and you ca
 <details>
 <summary><b>Which platforms are supported?</b></summary>
 
-macOS is the main, best-tested platform. The engine also runs on Windows and Linux, but keeping the Chrome window from taking focus while Claude works is tested on macOS only. Reports and fixes are welcome.
+macOS and Windows. Both are tested on every change (unit tests, and a smoke test that starts the engine and Chrome and drives a page over MCP), and Windows 11 was also tested by hand in VS Code: picking into the Claude prompt, the start page's dev servers, the camera tool and the browser tools. Linux should work but is untested. Keeping the Chrome window from taking focus while Claude works is tested on macOS only. Reports and fixes are welcome.
 </details>
 
 <details>
