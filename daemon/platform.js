@@ -71,10 +71,14 @@ function runCli(file, args, { timeout = 30000, env } = {}) {
   return new Promise(resolve => {
     const opts = { timeout, windowsHide: true, encoding: "utf8", env: env ? { ...process.env, ...env } : process.env };
     const done = (err, stdout, stderr) => resolve({ code: err ? (typeof err.code === "number" ? err.code : 1) : 0, out: `${stdout || ""}${stderr || ""}`.trim() || (err ? err.message : "") });
-    if (IS_WIN && /\.(cmd|bat)$/i.test(file)) {
-      const line = [file, ...args].map(cmdQuote).join(" ");
-      execFile(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", `"${line}"`], { ...opts, windowsVerbatimArguments: true }, done);
-    } else execFile(file, args, opts, done);
+    try {
+      if (IS_WIN && /\.(cmd|bat)$/i.test(file)) {
+        const line = [file, ...args].map(cmdQuote).join(" ");
+        execFile(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", `"${line}"`], { ...opts, windowsVerbatimArguments: true }, done);
+      } else execFile(file, args, opts, done);
+    } catch (e) {
+      resolve({ code: 1, out: e.message });
+    }
   });
 }
 

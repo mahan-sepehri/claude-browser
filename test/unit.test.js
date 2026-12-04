@@ -144,6 +144,12 @@ test("runCli runs an npm-style .cmd shim with awkward arguments", onWindows, asy
   assert.deepStrictEqual(JSON.parse(r.out), args);
 });
 
+test("runCli reports an argument cmd.exe can't take instead of throwing", onWindows, async () => {
+  const r = await platform.runCli("C:\\x\\fake.cmd", ["line\nbreak"]);
+  assert.strictEqual(r.code, 1);
+  assert.match(r.out, /not safe/);
+});
+
 test("runCli reports a failing program", async () => {
   const r = await platform.runCli(process.execPath, ["-e", "console.error('nope'); process.exit(3)"]);
   assert.strictEqual(r.code, 3);

@@ -35,7 +35,9 @@ jobs:
         run: |
           npm install -g @anthropic-ai/claude-code
           npm install --no-save electron
-          node test/register.js "$(node -p "require('electron')")"
+          # The first require downloads the binary and says so on stdout: warm it up, keep the last line.
+          node -e "require('electron')" > /dev/null
+          node test/register.js "$(node -p "require('electron')" | tail -n 1)"
         env:
           CI: "1"
       - name: Upload screenshots and engine log
