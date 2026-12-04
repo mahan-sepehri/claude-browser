@@ -141,6 +141,7 @@ const TOKEN = getToken();
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 // How long Chrome may take to answer one protocol call (an evaluate included).
 const PROTOCOL_TIMEOUT = 60000;
+const LAUNCH_TIMEOUT = 100000; // below the 120 s a tool call may take
 const WAIT_ARGS = ["text", "textGone", "selector", "expression", "ms", "timeout"];
 const WAIT_FIXED_MAX = 30000; // browser_wait({ ms })
 const { WAIT_MAX } = require("./launcher.js"); // browser_wait with a condition; the caller's request timeout follows it
@@ -760,6 +761,10 @@ class Engine {
         ignoreDefaultArgs: ["--mute-audio"],
         defaultViewport: null,
         protocolTimeout: PROTOCOL_TIMEOUT,
+        // A first start can be slow: Windows Defender scans a Chrome it has not
+        // seen before (CI has seen 7 s, 40 s and 2 minutes). Puppeteer's 30 s
+        // default turned that into a failed tool call.
+        timeout: LAUNCH_TIMEOUT,
         args,
       });
     }
