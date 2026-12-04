@@ -20,6 +20,26 @@ if (!process.env.CI) {
 const script = path.join(__dirname, "..", "mcp", "server.js");
 const electron = process.argv[2] || "";
 
+// `claude mcp list` checks servers only in a folder the user has trusted (it
+// says "Not checked (folder not trusted)" otherwise). On a CI machine nobody
+// can answer the trust dialog, so mark this folder trusted the way the dialog
+// does, in ~/.claude.json. Windows paths are stored both ways to be safe.
+function trustCwd() {
+  const fs = require("fs");
+  const os = require("os");
+  const file = path.join(os.homedir(), ".claude.json");
+  let config = {};
+  try {
+    config = JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch {}
+  config.projects = config.projects || {};
+  const cwd = process.cwd();
+  for (const key of new Set([cwd, cwd.replace(/\\/g, "/")])) {
+    config.projects[key] = { ...(config.projects[key] || {}), hasTrustDialogAccepted: true };
+  }
+  fs.writeFileSync(file, JSON.stringify(config, null, 2));
+}
+
 async function main() {
   const cli = platform.findClaude();
   if (!cli) {
@@ -37,6 +57,7 @@ async function main() {
     console.log(`add ${c.name} → ${add.code}: ${add.out}`);
     if (add.code !== 0) failed++;
   }
+  trustCwd();
   const list = await platform.runCli(cli, ["mcp", "list"], { timeout: 120000 });
   console.log(`mcp list → ${list.code}:\n${list.out}`);
   for (const c of cases) {
