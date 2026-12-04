@@ -9,3 +9,4 @@ HANDOFF.md
 .github/**
 *.vsix
 dev/**
+test/**

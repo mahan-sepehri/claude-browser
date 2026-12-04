@@ -45,6 +45,10 @@
     "url": "https://github.com/mahan-sepehri/sidepick/issues"
   },
   "main": "./extension.js",
+  "scripts": {
+    "test": "node --test test/unit.test.js",
+    "smoke": "node test/smoke.js"
+  },
   "activationEvents": [
     "onStartupFinished",
     "onWebviewPanel:claudeBrowser.panel"

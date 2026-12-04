@@ -7,7 +7,8 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const http = require("http");
-const { spawn, execFileSync } = require("child_process");
+const { spawn } = require("child_process");
+const { killByCommandLine, killPid, commandLineOf } = require("./platform.js");
 
 const HOME = process.env.SIDEPICK_HOME || path.join(os.homedir(), ".sidepick");
 // Before 0.35 the extension was called "Claude Browser" and kept its files here.
@@ -68,10 +69,8 @@ function enginePid(home = HOME) {
   try {
     const pid = Number(fs.readFileSync(path.join(home, "engine.pid"), "utf8").trim());
     if (!pid || !alive(pid)) return null;
-    if (process.platform !== "win32") {
-      const cmd = execFileSync("ps", ["-p", String(pid), "-o", "command="], { encoding: "utf8" });
-      if (!/daemon[\\/]daemon\.js/.test(cmd)) return null;
-    }
+    // The pid may have been reused by another program since.
+    if (!/daemon[\\/]daemon\.js/.test(commandLineOf(pid))) return null;
     return pid;
   } catch {
     return null;
@@ -90,9 +89,7 @@ async function stopEngine(port, home = HOME) {
     for (let i = 0; i < 20 && (await health(port, 300)); i++) await sleep(150);
   }
   if (pid && alive(pid)) {
-    try {
-      process.kill(pid, "SIGKILL");
-    } catch {}
+    killPid(pid);
     await sleep(200);
   }
 }
@@ -119,12 +116,8 @@ function migrateLegacyHome(port) {
       }
       await stopEngine(port, LEGACY_HOME);
       // A Chrome it left behind still runs on the old path, where the new engine would not find it.
-      if (process.platform !== "win32") {
-        try {
-          execFileSync("pkill", ["-9", "-f", "--", `--user-data-dir=${path.join(LEGACY_HOME, "profile")}`], { stdio: "ignore" });
-          await sleep(300);
-        } catch {}
-      }
+      killByCommandLine(`--user-data-dir=${path.join(LEGACY_HOME, "profile")}`);
+      await sleep(300);
       const move = async (from, to) => {
         for (let i = 0; ; i++) {
           try {
@@ -176,6 +169,9 @@ async function ensureEngine({ port, nodePath, env } = {}) {
   const out = fs.openSync(LOG_FILE, "a");
   const child = spawn(nodePath || process.execPath, [path.join(__dirname, "daemon.js")], {
     detached: true,
+    // Windows: a detached node.exe would otherwise get a console window of
+    // its own, and closing that window would end the engine.
+    windowsHide: true,
     stdio: ["ignore", out, out],
     env: { ...process.env, ...(env || {}), SIDEPICK_PORT: String(port) },
   });

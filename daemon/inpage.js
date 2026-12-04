@@ -549,8 +549,8 @@
     // Vue / Svelte dev builds keep a component name too.
     for (let n = el; n; n = n.parentElement) {
       const v = n.__vueParentComponent;
-      if (v && v.type) return v.type.name || v.type.__name || (v.type.__file || "").split("/").pop().replace(/\.vue$/, "") || "";
-      if (n.__svelte_meta && n.__svelte_meta.loc) return n.__svelte_meta.loc.file.split("/").pop();
+      if (v && v.type) return v.type.name || v.type.__name || (v.type.__file || "").split(/[\\/]/).pop().replace(/\.vue$/, "") || "";
+      if (n.__svelte_meta && n.__svelte_meta.loc) return n.__svelte_meta.loc.file.split(/[\\/]/).pop();
     }
     return "";
   }
@@ -1070,7 +1070,7 @@
       }
     }
     const tagName = el.tagName.toLowerCase();
-    const text = `${owner ? owner.name + " · " : ""}${tagName}${src ? " · " + src.split("/").pop() : ""} · ${size}${level ? `  ↑${level}` : ""}`;
+    const text = `${owner ? owner.name + " · " : ""}${tagName}${src ? " · " + src.split(/[\\/]/).pop() : ""} · ${size}${level ? `  ↑${level}` : ""}`;
     if (o.tag.textContent !== text) o.tag.textContent = text;
     o.tag.style.display = "block";
     const tw = o.tag.offsetWidth;

@@ -92,6 +92,10 @@ function getMap(scriptUrl) {
 }
 
 // Path shown to the user / opened in the editor.
+// "/C:/proj/x.tsx" (a Windows path written as a URL path) → "C:/proj/x.tsx".
+const fromUrlPath = p => p.replace(/^\/([A-Za-z]:[\\/])/, "$1");
+const IN_NODE_MODULES = /(^|[\\/])node_modules[\\/]/;
+
 function displayPath(scriptUrl, source) {
   let u;
   try {
@@ -101,17 +105,19 @@ function displayPath(scriptUrl, source) {
   }
   const p = decodeURIComponent(u.pathname);
   // Vite: files under the project root are served at their own path.
-  if (p.startsWith("/@fs/")) return p.slice(4);
-  if (/\.(m?[jt]sx?|vue|svelte|astro|mdx)$/.test(p) && !p.includes("/node_modules/") && !p.startsWith("/_next/") && !p.startsWith("/static/")) {
+  if (p.startsWith("/@fs/")) return fromUrlPath(p.slice(4));
+  if (/\.(m?[jt]sx?|vue|svelte|astro|mdx)$/.test(p) && !IN_NODE_MODULES.test(p) && !p.startsWith("/_next/") && !p.startsWith("/static/")) {
     return p.replace(/^\//, "");
   }
   // Bundled (webpack / Next / CRA): use the map's source path.
   if (source) {
-    return source
-      .replace(/^webpack:\/\/[^/]*\//, "")
-      .replace(/^file:\/\//, "")
-      .replace(/^(\.\/)+/, "")
-      .replace(/\?.*$/, "");
+    return fromUrlPath(
+      source
+        .replace(/^webpack:\/\/[^/]*\//, "")
+        .replace(/^file:\/\//, "")
+        .replace(/^(\.\/)+/, "")
+        .replace(/\?.*$/, "")
+    );
   }
   return p.replace(/^\//, "");
 }
@@ -123,7 +129,7 @@ function absolutePath(map, source) {
     if (source && !/^[a-z]+:/i.test(source)) candidates.push(path.resolve(path.dirname(map.file), source));
     candidates.push(map.file);
   }
-  return candidates.find(c => !c.includes("/node_modules/") && fs.existsSync(c)) || null;
+  return candidates.find(c => !IN_NODE_MODULES.test(c) && fs.existsSync(c)) || null;
 }
 
 // Resolve one generated location (1-based line/col) to "path:line:col", or null.
@@ -147,7 +153,7 @@ async function resolveLocation(scriptUrl, line, col) {
   // several projects are open (both may have src/components/ui/input.tsx).
   let file = absolutePath(entry.map, source ? root + source : "");
   if (!file) file = displayPath(scriptUrl, source ? root + source : "");
-  if (/(^|\/)node_modules\//.test(file)) return null;
+  if (IN_NODE_MODULES.test(file)) return null;
   return `${file}:${best[2] + 1}:${best[3] + 1}`;
 }
 
@@ -172,4 +178,4 @@ function clearCache() {
   cache.clear();
 }
 
-module.exports = { resolveLocation, resolveMarkers, clearCache, decodeMappings };
+module.exports = { resolveLocation, resolveMarkers, clearCache, decodeMappings, displayPath, fromUrlPath };

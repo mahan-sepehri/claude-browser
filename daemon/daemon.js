@@ -12,7 +12,8 @@ const os = require("os");
 const { qrSvg } = require("./qr.js");
 const path = require("path");
 const crypto = require("crypto");
-const { execSync, execFileSync, execFile } = require("child_process");
+const { execFileSync, execFile } = require("child_process");
+const platform = require("./platform.js");
 const { AsyncLocalStorage } = require("async_hooks");
 const { WebSocketServer } = require("ws");
 const puppeteer = require("puppeteer-core");
@@ -384,7 +385,7 @@ function srcFile(src) {
 function importerCount(file) {
   if (importerCache.has(file)) return Promise.resolve(importerCache.get(file));
   const { execFile } = require("child_process");
-  const run = (args, cwd) => new Promise(res => execFile("git", args, { cwd, timeout: 4000, maxBuffer: 32 << 20 }, (err, out) => res({ err, out: String(out || "") })));
+  const run = (args, cwd) => new Promise(res => execFile("git", args, { cwd, timeout: 4000, maxBuffer: 32 << 20, windowsHide: true }, (err, out) => res({ err, out: String(out || "") })));
   return (async () => {
     let n = -1;
     const top = await run(["rev-parse", "--show-toplevel"], path.dirname(file));
@@ -685,10 +686,10 @@ class Engine {
     this.statusText = text || "";
   }
 
+  // Stops every Chrome running on our profile: one left behind (a crash, an
+  // engine killed) holds the profile, and a new start would hand off to it.
   killChrome() {
-    try {
-      execSync(`pkill -9 -f -- "--user-data-dir=${PROFILE}"`, { stdio: "ignore" });
-    } catch {}
+    platform.killByCommandLine(`--user-data-dir=${PROFILE}`);
   }
 
   // Decides which Chromium to run, downloading our own build when there is

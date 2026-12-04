@@ -7,7 +7,7 @@ const vscode = require("vscode");
 const fs = require("fs");
 const path = require("path");
 const os = require("os");
-const { execFileSync } = require("child_process");
+const { findNode, findClaude, runCli, mcpAddArgs, mcpEntryBroken } = require("./daemon/platform.js");
 const { ensureEngine, stopEngine, migrateLegacyHome, writeConfig, HOME } = require("./daemon/launcher.js");
 
 // A small log of what the editor side does (bridge, picks, mentions), next to
@@ -30,13 +30,8 @@ function cfg() {
 
 // Prefer a real Node; fall back to the editor's own runtime.
 function nodeRuntime() {
-  const custom = cfg().get("nodePath");
-  const candidates = [custom, "/opt/homebrew/bin/node", "/usr/local/bin/node", "/usr/bin/node"].filter(Boolean);
-  for (const c of candidates) if (fs.existsSync(c)) return { nodePath: c, env: {} };
-  try {
-    const p = execFileSync(process.env.SHELL || "/bin/zsh", ["-lc", "command -v node"], { encoding: "utf8", timeout: 4000 }).trim();
-    if (p && fs.existsSync(p)) return { nodePath: p, env: {} };
-  } catch {}
+  const p = findNode((cfg().get("nodePath") || "").trim());
+  if (p) return { nodePath: p, env: {} };
   return { nodePath: process.execPath, env: { ELECTRON_RUN_AS_NODE: "1" } };
 }
 
@@ -372,44 +367,72 @@ function writeMcpShim(extPath) {
 
 // The `claude` CLI: on PATH, else the one bundled with the Claude Code extension.
 function claudeCli() {
-  try {
-    const p = execFileSync(process.env.SHELL || "/bin/zsh", ["-lc", "command -v claude"], { encoding: "utf8", timeout: 4000 }).trim();
-    if (p && fs.existsSync(p)) return p;
-  } catch {}
+  const p = findClaude();
+  if (p) return p;
   const ext = vscode.extensions.getExtension("anthropic.claude-code");
   if (ext) {
-    for (const rel of ["resources/native-binary/claude", "resources/native-binary/claude.exe"]) {
+    for (const rel of ["resources/native-binary/claude.exe", "resources/native-binary/claude"]) {
       const p = path.join(ext.extensionPath, rel);
       if (fs.existsSync(p)) return p;
     }
   }
-  return "claude";
+  return "";
 }
 
 // The name the MCP server was registered under before 0.35 ("Claude Browser").
 const LEGACY_MCP = "claude-browser";
-function mcpRegistered(name = "sidepick") {
+function mcpEntry(name = "sidepick") {
   try {
     const conf = JSON.parse(fs.readFileSync(path.join(os.homedir(), ".claude.json"), "utf8"));
-    return !!(conf.mcpServers && conf.mcpServers[name]);
+    return (conf.mcpServers && conf.mcpServers[name]) || null;
   } catch {
-    return false;
+    return null;
   }
 }
+const mcpRegistered = name => !!mcpEntry(name);
 
-function registerMcp() {
-  const { nodePath } = nodeRuntime();
+// Runs `claude mcp add` itself (no terminal: its shell may be PowerShell, cmd
+// or bash, and each quotes differently).
+async function registerMcp() {
+  const { nodePath, env } = nodeRuntime();
   const cli = claudeCli();
-  const q = s => (process.platform === "win32" ? `"${s}"` : `'${s.replace(/'/g, "'\\''")}'`);
-  const t = vscode.window.createTerminal("Sidepick MCP");
-  t.show();
-  // Remove an earlier registration first, under this name and under the old one.
-  const rm = [LEGACY_MCP, "sidepick"].map(n => (process.platform === "win32" ? `& ${q(cli)} mcp remove --scope user ${n} 2>$null; ` : `${q(cli)} mcp remove --scope user ${n} >/dev/null 2>&1; `)).join("") + (process.platform === "win32" ? "& " : "");
-  t.sendText(`${rm}${q(cli)} mcp add --scope user sidepick -- ${q(nodePath)} ${q(MCP_SHIM)}`);
-  vscode.window.showInformationMessage("Sidepick: registered with Claude Code. Start a new Claude Code session to get the browser_* tools.");
+  const addArgs = mcpAddArgs({ nodePath, env, script: MCP_SHIM });
+  const shown = ["claude", ...addArgs].map(a => (/[\s"']/.test(a) ? JSON.stringify(a) : a)).join(" ");
+  if (!cli) {
+    xlog("register: no claude CLI found");
+    const copy = "Copy command";
+    const a = await vscode.window.showErrorMessage("Sidepick: the Claude Code CLI (claude) was not found. Install Claude Code, or run this command in a terminal:", { modal: true, detail: shown }, copy);
+    if (a === copy) await vscode.env.clipboard.writeText(shown);
+    return false;
+  }
+  return vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: "Sidepick: registering with Claude Code…" }, async () => {
+    // Remove an earlier registration first, under this name and under the old one.
+    for (const n of [LEGACY_MCP, "sidepick"]) await runCli(cli, ["mcp", "remove", "--scope", "user", n]);
+    const r = await runCli(cli, addArgs);
+    xlog("register:", cli, addArgs, "→", r.code, r.out.slice(0, 500));
+    if (r.code === 0) {
+      vscode.window.showInformationMessage("Sidepick: registered with Claude Code. Start a new Claude Code session to get the browser_* tools.");
+      return true;
+    }
+    const copy = "Copy command";
+    const a = await vscode.window.showErrorMessage(`Sidepick: registering with Claude Code failed: ${r.out.slice(0, 300)}`, copy);
+    if (a === copy) await vscode.env.clipboard.writeText(shown);
+    return false;
+  });
 }
 
 async function offerMcpRegistration(context) {
+  // A registration that starts the editor instead of Node never worked: offer to replace it, once per version.
+  const broken = mcpEntryBroken(mcpEntry());
+  if (broken) {
+    const key = `mcpRepairOffered-${require("./package.json").version}`;
+    if (context.globalState.get(key)) return;
+    context.globalState.update(key, true);
+    const fix = "Register again";
+    const a = await vscode.window.showWarningMessage("Sidepick: its registration with Claude Code starts the editor instead of Node, so the browser tools don't load. Register it again?", fix);
+    if (a === fix) await registerMcp();
+    return;
+  }
   if (mcpRegistered() || context.globalState.get("mcpOfferDismissed")) return;
   const yes = "Register";
   const never = "Don't ask again";
