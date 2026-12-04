@@ -150,6 +150,17 @@ async function main() {
     fs.writeFileSync(path.join(ARTIFACTS, "page.png"), Buffer.from(img.data, "base64"));
   });
 
+  await step("Chrome's window is visible (Windows)", async () => {
+    if (process.platform !== "win32") return;
+    // Puppeteer starts Chrome with windowsHide, and on Windows that hides its window.
+    let shown = false;
+    for (let i = 0; i < 10 && !shown; i++) {
+      shown = platform.findByCommandLine(PROFILE_FLAG).some(pid => hasVisibleWindow(pid));
+      if (!shown) await sleep(500);
+    }
+    assert(shown, "Chrome is running but none of its windows is visible");
+  });
+
   screenshotDesktop("desktop-running.png");
 
   let leftover;

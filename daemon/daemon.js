@@ -12,7 +12,7 @@ const os = require("os");
 const { qrSvg } = require("./qr.js");
 const path = require("path");
 const crypto = require("crypto");
-const { execFileSync, execFile } = require("child_process");
+const { execFileSync, execFile, spawn } = require("child_process");
 const platform = require("./platform.js");
 const { AsyncLocalStorage } = require("async_hooks");
 const { WebSocketServer } = require("ws");
@@ -307,20 +307,12 @@ async function localServers(chromePort) {
   if (Date.now() - serversCache.at < 3000) return serversCache.list;
   let ports = [];
   try {
-    const { execFile } = require("child_process");
-    const out = await new Promise(res => execFile("lsof", ["-nP", "-iTCP", "-sTCP:LISTEN", "-Fpcn"], { timeout: 3000 }, (_e, stdout) => res(stdout || "")));
-    let cmd = "";
     const seen = new Map();
-    for (const line of out.split("\n")) {
-      if (line[0] === "c") cmd = line.slice(1);
-      else if (line[0] === "n") {
-        const m = /:(\d+)$/.exec(line);
-        const port = m && Number(m[1]);
-        if (!port || port === PORT || port === chromePort || port < 1024) continue;
-        // Editors and browsers listen on plenty of ports that are not sites.
-        if (/^(Cursor|Code|Electron|Google|Chrome|Brave|Microsoft|Slack|Discord|Spotify|rapportd|ControlCe|sharingd|AirPlay|figma|Figma|com\.docker\.backend|adb)/i.test(cmd)) continue;
-        if (!seen.has(port)) seen.set(port, cmd);
-      }
+    for (const { port, cmd } of await platform.listeningPorts()) {
+      if (!port || port === PORT || port === chromePort || port < 1024) continue;
+      // Editors, browsers and the system listen on plenty of ports that are not sites.
+      if (/^(Cursor|Code|Electron|Google|Chrome|Brave|Microsoft|msedge|Slack|Discord|Spotify|rapportd|ControlCe|sharingd|AirPlay|figma|Figma|com\.docker\.backend|adb|svchost|System|lsass|wininit|services|spoolsv|Idle)/i.test(cmd)) continue;
+      if (!seen.has(port)) seen.set(port, cmd);
     }
     ports = [...seen].slice(0, 40);
   } catch {}
@@ -716,7 +708,7 @@ class Engine {
         })
         .catch(e => {
           this.installStarted = false;
-          log("browser download failed", e.message);
+          log("browser download failed:", e.message || e.code || String(e));
         });
     }
     return pick;
@@ -749,6 +741,14 @@ class Engine {
         browser = await this.launchViaLaunchServices(executablePath, args);
       } catch (e) {
         log("LaunchServices start failed, falling back to a child process:", e.message);
+        this.killChrome();
+      }
+    }
+    if (process.platform === "win32") {
+      try {
+        browser = await this.launchDetached(executablePath, args);
+      } catch (e) {
+        log("detached start failed, falling back to a child process:", e.message);
         this.killChrome();
       }
     }
@@ -1042,10 +1042,50 @@ class Engine {
       "--disable-renderer-backgrounding",
       ...args,
     ], { timeout: 20000 });
-    for (let i = 0; i < 150 && !fs.existsSync(portFile); i++) await sleep(100);
+    return this.connectByPortFile(portFile, "LaunchServices", 15000);
+  }
+
+  // Windows: puppeteer.launch starts Chrome with windowsHide, which on Windows
+  // means SW_HIDE: Chrome runs, the tools work, but its window never appears.
+  // So Chrome is started here, visible and detached, and connected to like the
+  // macOS start above. It starts without a window; launch() opens the first
+  // one with openPage(), in the background.
+  async launchDetached(executablePath, args) {
+    const portFile = path.join(PROFILE, "DevToolsActivePort");
+    fs.mkdirSync(PROFILE, { recursive: true });
+    fs.rmSync(portFile, { force: true });
+    log("starting Chrome detached");
+    const child = spawn(executablePath, [
+      "--no-startup-window",
+      `--user-data-dir=${PROFILE}`,
+      "--remote-debugging-port=0",
+      "--password-store=basic",
+      "--disable-background-timer-throttling",
+      "--disable-backgrounding-occluded-windows",
+      "--disable-renderer-backgrounding",
+      ...args,
+    ], { detached: true, stdio: "ignore", windowsHide: false });
+    let failed = null;
+    child.on("error", e => (failed = e));
+    child.unref();
+    // A first start can be slow (Windows Defender scans a Chrome it has not seen).
+    return this.connectByPortFile(portFile, "detached", LAUNCH_TIMEOUT, () => failed);
+  }
+
+  async connectByPortFile(portFile, how, timeoutMs, failure = () => null) {
+    const until = Date.now() + timeoutMs;
+    while (!fs.existsSync(portFile) && Date.now() < until) {
+      if (failure()) throw failure();
+      await sleep(100);
+    }
     if (!fs.existsSync(portFile)) throw new Error("Chrome did not report a DevTools port");
-    const [port, wsPath] = fs.readFileSync(portFile, "utf8").trim().split("\n");
-    log("chrome started via LaunchServices on port", port);
+    // Chrome writes the file in two steps: wait for both lines.
+    let port = "", wsPath = "";
+    for (let i = 0; i < 20 && !wsPath; i++) {
+      [port, wsPath] = fs.readFileSync(portFile, "utf8").trim().split("\n");
+      if (!wsPath) await sleep(50);
+    }
+    log(`chrome started (${how}) on port`, port);
     return puppeteer.connect({ browserWSEndpoint: `ws://127.0.0.1:${port}${wsPath}`, defaultViewport: null, protocolTimeout: PROTOCOL_TIMEOUT });
   }
 
@@ -2975,16 +3015,11 @@ class Engine {
     return false;
   }
 
-  // macOS: an image file onto the clipboard.
+  // An image file onto the clipboard (macOS, Windows).
   copyImage(file) {
-    if (process.platform !== "darwin" || !file) return false;
-    try {
-      execFileSync("/usr/bin/osascript", ["-e", `set the clipboard to (read (POSIX file ${JSON.stringify(file)}) as «class PNGf»)`], { timeout: 5000, stdio: "ignore" });
-      return true;
-    } catch (e) {
-      log("copy image", e.message.split("\n")[0]);
-      return false;
-    }
+    const ok = platform.copyImageFile(file);
+    if (!ok && file) log("copy image failed");
+    return ok;
   }
 
   // A picture of a part of the page (page coordinates), taken on the tab's
@@ -3067,7 +3102,7 @@ class Engine {
     const url = await frame.evaluate(() => location.href).catch(() => tab.page.url());
     const file = await this.reportAnnotation({ marks, found, image, url, vp, label, note: msg.note }, this.bridgeTarget());
     const copied = this.copyImage(file);
-    return { text: this.sentText("Marked screenshot") + (copied ? " The picture is on the clipboard too (⌘V)." : "") };
+    return { text: this.sentText("Marked screenshot") + (copied ? ` The picture is on the clipboard too (${platform.PASTE_KEY}).` : "") };
   }
 
   async setScheme(value) {
@@ -4314,7 +4349,7 @@ class Engine {
       }
 
       case "upload": {
-        const paths = (args.paths || []).map(p => path.resolve(String(p).replace(/^~(?=\/|$)/, os.homedir())));
+        const paths = (args.paths || []).map(p => path.resolve(String(p).replace(/^~(?=[\\/]|$)/, os.homedir())));
         const missing = paths.filter(p => !fs.existsSync(p));
         if (!paths.length || missing.length) throw new Error(missing.length ? `File not found: ${missing.join(", ")}` : "Pass paths");
         if (args.ref || args.selector) {

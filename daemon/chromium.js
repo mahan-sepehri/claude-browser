@@ -19,6 +19,17 @@ function lib() {
   return require("@puppeteer/browsers");
 }
 
+// Windows: Chrome, Brave and Chromium install per user (in LOCALAPPDATA) when
+// the installer runs without admin rights, and machine-wide otherwise. Edge
+// comes with Windows: last, as the fallback.
+function windowsBrowsers() {
+  if (process.platform !== "win32") return [];
+  const e = process.env;
+  const roots = [e.ProgramFiles || "C:\\Program Files", e["ProgramFiles(x86)"] || "C:\\Program Files (x86)", e.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local")];
+  const apps = ["Google\\Chrome\\Application\\chrome.exe", "BraveSoftware\\Brave-Browser\\Application\\brave.exe", "Chromium\\Application\\chrome.exe", "Microsoft\\Edge\\Application\\msedge.exe"];
+  return apps.flatMap(app => roots.map(root => path.win32.join(root, app)));
+}
+
 function systemBrowsers() {
   const home = os.homedir();
   const candidates = [
@@ -33,10 +44,7 @@ function systemBrowsers() {
     "/usr/bin/chromium",
     "/usr/bin/chromium-browser",
     "/snap/bin/chromium",
-    "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
-    "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
-    "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
-    "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
+    ...windowsBrowsers(),
   ];
   return candidates.filter(p => fs.existsSync(p));
 }
@@ -133,7 +141,7 @@ async function pickBrowser(mode) {
   return { executablePath: null, kind: "managed", needsInstall: true };
 }
 
-module.exports = { pickBrowser, installManaged, managedBrowser, systemBrowsers, cmpVersion, CACHE_DIR, HOME };
+module.exports = { pickBrowser, installManaged, managedBrowser, systemBrowsers, windowsBrowsers, cmpVersion, CACHE_DIR, HOME };
 
 if (require.main === module) {
   // `node daemon/chromium.js install` — fetch the browser ahead of time.

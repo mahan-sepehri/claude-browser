@@ -155,3 +155,68 @@ test("runCli reports a failing program", async () => {
   assert.strictEqual(r.code, 3);
   assert.match(r.out, /nope/);
 });
+
+test("netstat and tasklist output become ports with their program", () => {
+  const netstat = [
+    "Active Connections",
+    "",
+    "  Proto  Local Address          Foreign Address        State           PID",
+    "  TCP    0.0.0.0:135            0.0.0.0:0              LISTENING       668",
+    "  TCP    127.0.0.1:47321        0.0.0.0:0              LISTENING       7900",
+    "  TCP    192.168.64.50:49800    140.82.121.4:443       ESTABLISHED     4120",
+    "  TCP    [::1]:5173             [::]:0                 LISTENING       5512",
+    "  TCP    [::]:3000              [::]:0                 LISTENING       99999",
+  ].join("\r\n");
+  const tasklist = ['"svchost.exe","668","Services","0","12,000 K"', '"node.exe","7900","Console","1","50,000 K"', '"node.exe","5512","Console","1","90,000 K"'].join("\r\n");
+  assert.deepEqual(platform.parseNetstat(netstat, tasklist), [
+    { port: 135, cmd: "svchost" },
+    { port: 47321, cmd: "node" },
+    { port: 5173, cmd: "node" },
+    { port: 3000, cmd: "" },
+  ]);
+});
+
+test("lsof -F output becomes ports with their program", () => {
+  assert.deepEqual(platform.parseLsof("p123\ncnode\nn127.0.0.1:5173\nn[::1]:5173\np9\ncCursor\nn*:51000\n"), [
+    { port: 5173, cmd: "node" },
+    { port: 5173, cmd: "node" },
+    { port: 51000, cmd: "Cursor" },
+  ]);
+});
+
+test("listeningPorts finds a server listening on this machine", async () => {
+  const http = require("http");
+  const srv = http.createServer((_q, r) => r.end("ok"));
+  await new Promise(r => srv.listen(0, "127.0.0.1", r));
+  const { port } = srv.address();
+  try {
+    const found = await platform.listeningPorts();
+    const me = found.find(f => f.port === port);
+    assert(me, `port ${port} not in ${JSON.stringify(found.slice(0, 20))}`);
+    assert.match(me.cmd, /node/i);
+  } finally {
+    srv.close();
+  }
+});
+
+test("an image file goes onto the clipboard as a picture", onWindows, () => {
+  // A 2×2 red PNG.
+  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVR4nGP8z8DAwMDAxMDAwMDAAAANHQEDasKb6QAAAABJRU5ErkJggg==", "base64");
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "sidepick-clip-")), "shot.png");
+  fs.writeFileSync(file, png);
+  assert.strictEqual(platform.copyImageFile(file), true);
+  const { execFileSync } = require("child_process");
+  const has = execFileSync("powershell.exe", ["-NoProfile", "-STA", "-Command", "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Clipboard]::ContainsImage()"], { encoding: "utf8", windowsHide: true }).trim();
+  assert.strictEqual(has, "True");
+});
+
+test("Windows browsers are looked for per user too, Chrome before Edge", onWindows, () => {
+  const { windowsBrowsers, systemBrowsers } = require("../daemon/chromium.js");
+  const list = windowsBrowsers();
+  assert(list.includes(path.win32.join(process.env.LOCALAPPDATA, "Google\\Chrome\\Application\\chrome.exe")), "per-user Chrome is not looked for");
+  assert(list.some(p => /brave\.exe$/i.test(p)), "Brave is not looked for");
+  const firstEdge = list.findIndex(p => /msedge\.exe$/i.test(p));
+  assert(list.slice(firstEdge).every(p => /msedge\.exe$/i.test(p)), "Edge must come last");
+  // Every Windows machine has Edge at least.
+  assert(systemBrowsers().length > 0, "no browser found");
+});

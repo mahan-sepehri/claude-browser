@@ -7,7 +7,7 @@ const vscode = require("vscode");
 const fs = require("fs");
 const path = require("path");
 const os = require("os");
-const { findNode, findClaude, runCli, mcpAddArgs, mcpEntryBroken } = require("./daemon/platform.js");
+const { findNode, findClaude, runCli, mcpAddArgs, mcpEntryBroken, PASTE_KEY } = require("./daemon/platform.js");
 const { ensureEngine, stopEngine, migrateLegacyHome, writeConfig, HOME } = require("./daemon/launcher.js");
 
 // A small log of what the editor side does (bridge, picks, mentions), next to
@@ -302,7 +302,7 @@ async function onPick(pick) {
     if (!isShot && mode === "both") await vscode.env.clipboard.writeText(pick.report);
     try {
       await mentionFile(writePickFile(`${isShot ? "marks" : "errors"}-${Date.now()}.md`, pick.report));
-      vscode.window.setStatusBarMessage(isShot ? "$(device-camera) Marked area added to the Claude prompt — the screenshot is on the clipboard too (⌘V)" : "$(bug) Error report added to the Claude prompt", 5000);
+      vscode.window.setStatusBarMessage(isShot ? `$(device-camera) Marked area added to the Claude prompt — the screenshot is on the clipboard too (${PASTE_KEY})` : "$(bug) Error report added to the Claude prompt", 5000);
       return;
     } catch {}
   }
@@ -337,12 +337,12 @@ async function onPick(pick) {
       // keeps its blinking caret and gets ⌘V / ⌘A even after you click the
       // prompt. Replay the focus change once Cursor is in front again.
       pendingRefocus = vscode.window.state.focused ? null : { uri: doc.uri.toString(), session: !!session, at: Date.now() };
-      vscode.window.setStatusBarMessage(isShot ? `$(device-camera) Marked area added to the Claude prompt at ${path.basename(target.file)}:${target.line} — the screenshot is on the clipboard too (⌘V)` : isErrors ? `$(bug) ${pick.count > 1 ? `${pick.count} errors` : "Error"} added to the Claude prompt at ${path.basename(target.file)}:${target.line}${session ? ` (${session.label})` : ""}` : `$(target) ${name} added to the Claude prompt${session ? ` (${session.label})` : ""}`, 4000);
+      vscode.window.setStatusBarMessage(isShot ? `$(device-camera) Marked area added to the Claude prompt at ${path.basename(target.file)}:${target.line} — the screenshot is on the clipboard too (${PASTE_KEY})` : isErrors ? `$(bug) ${pick.count > 1 ? `${pick.count} errors` : "Error"} added to the Claude prompt at ${path.basename(target.file)}:${target.line}${session ? ` (${session.label})` : ""}` : `$(target) ${name} added to the Claude prompt${session ? ` (${session.label})` : ""}`, 4000);
     } catch {
       vscode.window.setStatusBarMessage(`$(target) ${name} selected — Claude Code command not available`, 4000);
     }
   } else if (isShot) {
-    vscode.window.setStatusBarMessage("$(device-camera) Annotated screenshot copied — paste it into the Claude prompt (⌘V); Claude gets the marked elements from the browser", 6000);
+    vscode.window.setStatusBarMessage(`$(device-camera) Annotated screenshot copied — paste it into the Claude prompt (${PASTE_KEY}); Claude gets the marked elements from the browser`, 6000);
   } else if (!target) {
     vscode.window.setStatusBarMessage(isErrors ? "$(bug) Error report copied (no source line in this workspace) — paste it into the Claude prompt" : "$(target) Element report copied (no source location in this workspace) — paste it, or ask Claude to read the pick", 5000);
   } else {

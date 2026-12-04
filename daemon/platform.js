@@ -177,3 +177,71 @@ function mcpEntryBroken(entry) {
 
 module.exports.mcpAddArgs = mcpAddArgs;
 module.exports.mcpEntryBroken = mcpEntryBroken;
+
+// Listening TCP ports and the program behind each: [{ port, cmd }], one entry
+// per port. macOS: lsof. Windows: netstat for the ports, tasklist for the names
+// (lsof does not exist there). Never throws: an empty list when neither works.
+function parseLsof(out) {
+  const found = [];
+  let cmd = "";
+  for (const line of out.split("\n")) {
+    if (line[0] === "c") cmd = line.slice(1);
+    else if (line[0] === "n") {
+      const m = /:(\d+)$/.exec(line);
+      if (m) found.push({ port: Number(m[1]), cmd });
+    }
+  }
+  return found;
+}
+
+// `netstat -ano` lines: "  TCP    [::1]:5173    [::]:0    LISTENING    1234".
+// `tasklist /fo csv /nh` lines: "\"node.exe\",\"1234\",\"Console\",\"1\",\"40,000 K\"".
+function parseNetstat(netstat, tasklist) {
+  const names = new Map();
+  for (const line of tasklist.split(/\r?\n/)) {
+    const m = /^"([^"]*)","(\d+)"/.exec(line);
+    if (m) names.set(Number(m[2]), m[1].replace(/\.exe$/i, ""));
+  }
+  const found = [];
+  for (const line of netstat.split(/\r?\n/)) {
+    const m = /^\s*TCP\s+(\S+):(\d+)\s+\S+\s+LISTENING\s+(\d+)\s*$/i.exec(line);
+    if (m) found.push({ port: Number(m[2]), cmd: names.get(Number(m[3])) || "" });
+  }
+  return found;
+}
+
+function listeningPorts() {
+  const run = (file, args) =>
+    new Promise(res => execFile(file, args, { timeout: 5000, windowsHide: true, maxBuffer: 8 << 20 }, (_e, stdout) => res(String(stdout || ""))));
+  if (IS_WIN) return Promise.all([run("netstat.exe", ["-ano", "-p", "TCP"]), run("netstat.exe", ["-ano", "-p", "TCPv6"]), run("tasklist.exe", ["/fo", "csv", "/nh"])]).then(([v4, v6, tl]) => parseNetstat(v4 + "\n" + v6, tl));
+  return run("lsof", ["-nP", "-iTCP", "-sTCP:LISTEN", "-Fpcn"]).then(parseLsof);
+}
+
+module.exports.listeningPorts = listeningPorts;
+module.exports.parseNetstat = parseNetstat;
+module.exports.parseLsof = parseLsof;
+
+// An image file onto the system clipboard, as a picture (for pasting into the
+// Claude prompt). macOS: osascript. Windows: WinForms, which needs an STA thread
+// (-STA). Returns whether it worked.
+function copyImageFile(file) {
+  if (!file) return false;
+  try {
+    if (process.platform === "darwin") {
+      execFileSync("/usr/bin/osascript", ["-e", `set the clipboard to (read (POSIX file ${JSON.stringify(file)}) as «class PNGf»)`], { timeout: 5000, stdio: "ignore" });
+      return true;
+    }
+    if (IS_WIN) {
+      const script = "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; $i = [System.Drawing.Image]::FromFile($env:SIDEPICK_IMAGE); [System.Windows.Forms.Clipboard]::SetImage($i); $i.Dispose()";
+      execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-STA", "-Command", script], { timeout: 15000, stdio: "ignore", windowsHide: true, env: { ...process.env, SIDEPICK_IMAGE: file } });
+      return true;
+    }
+  } catch {}
+  return false;
+}
+
+// How the user pastes, for messages.
+const PASTE_KEY = process.platform === "darwin" ? "⌘V" : "Ctrl+V";
+
+module.exports.copyImageFile = copyImageFile;
+module.exports.PASTE_KEY = PASTE_KEY;
