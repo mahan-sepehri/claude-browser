@@ -245,3 +245,43 @@ const PASTE_KEY = process.platform === "darwin" ? "⌘V" : "Ctrl+V";
 
 module.exports.copyImageFile = copyImageFile;
 module.exports.PASTE_KEY = PASTE_KEY;
+
+// Windows: brings the visible window of a process whose command line contains
+// `fragment` to the front. Chrome's own bringToFront cannot do it there: a
+// process that is not in front may only flash its taskbar button. A tapped
+// Alt key lifts that lock for the SetForegroundWindow that follows (the usual
+// workaround). Prefers the window whose title starts with `title`. Resolves to
+// whether a window came to the front.
+function raiseWindowOf(fragment, title = "") {
+  if (!IS_WIN) return Promise.resolve(false);
+  const script = [
+    'Add-Type @"',
+    "using System; using System.Runtime.InteropServices;",
+    "public class SidepickFg {",
+    '  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);',
+    '  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int c);',
+    '  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);',
+    '  [DllImport("user32.dll")] public static extern void keybd_event(byte k, byte s, uint f, UIntPtr e);',
+    "}",
+    '"@',
+    "$f = $env:SIDEPICK_RAISE_MATCH; $t = $env:SIDEPICK_RAISE_TITLE",
+    "$ids = Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -and $_.CommandLine.Contains($f) } | ForEach-Object { $_.ProcessId }",
+    "$w = @(Get-Process -Id $ids -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 })",
+    "if (!$w.Count) { 'none'; exit }",
+    "$p = ($w | Where-Object { $t -and $_.MainWindowTitle.StartsWith($t) } | Select-Object -First 1); if (!$p) { $p = $w[0] }",
+    "$h = $p.MainWindowHandle",
+    "[SidepickFg]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero); [SidepickFg]::keybd_event(0x12, 0, 2, [UIntPtr]::Zero)",
+    "if ([SidepickFg]::IsIconic($h)) { [SidepickFg]::ShowWindow($h, 9) | Out-Null }",
+    "[SidepickFg]::SetForegroundWindow($h)",
+  ].join("\n");
+  return new Promise(resolve => {
+    execFile(
+      "powershell.exe",
+      ["-NoProfile", "-NonInteractive", "-Command", script],
+      { timeout: 15000, windowsHide: true, env: { ...process.env, SIDEPICK_RAISE_MATCH: fragment, SIDEPICK_RAISE_TITLE: title } },
+      (_e, stdout) => resolve(/True/.test(stdout || ""))
+    );
+  });
+}
+
+module.exports.raiseWindowOf = raiseWindowOf;

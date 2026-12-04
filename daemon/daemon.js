@@ -793,6 +793,7 @@ class Engine {
     const page = pages[0] || (await this.openPage());
     for (const extra of pages.slice(1)) await extra.close().catch(() => {});
     lap("first page open");
+    await this.fitWindowToScreen(page);
     const tab = await this.addTab(page);
     await this.activate(tab, { user: front });
     lap("first tab ready");
@@ -1043,6 +1044,28 @@ class Engine {
       ...args,
     ], { timeout: 20000 });
     return this.connectByPortFile(portFile, "LaunchServices", 15000);
+  }
+
+  // Chrome opens at --window-size (1440×1000). On a smaller screen (a 1366×768
+  // laptop) that puts the bottom of the window, and Sidepick's toolbar, off
+  // screen: shrink it to the screen's free area. Best effort.
+  async fitWindowToScreen(page) {
+    let session;
+    try {
+      session = await page.target().createCDPSession();
+      const { windowId, bounds } = await session.send("Browser.getWindowForTarget");
+      if (bounds.windowState && bounds.windowState !== "normal") return;
+      const scr = await page.evaluate(() => ({ w: screen.availWidth, h: screen.availHeight, l: screen.availLeft || 0, t: screen.availTop || 0 }));
+      if (!scr.w || !scr.h || (bounds.width <= scr.w && bounds.height <= scr.h)) return;
+      const width = Math.min(bounds.width, scr.w);
+      const height = Math.min(bounds.height, scr.h);
+      await session.send("Browser.setWindowBounds", { windowId, bounds: { left: scr.l, top: scr.t, width, height } });
+      log(`window fitted to the screen: ${width}x${height}`);
+    } catch (e) {
+      log("fit window:", e.message);
+    } finally {
+      if (session) session.detach().catch(() => {});
+    }
   }
 
   // Windows: puppeteer.launch starts Chrome with windowsHide, which on Windows
@@ -3683,6 +3706,12 @@ class Engine {
       try {
         execFileSync("/usr/bin/open", ["-a", exe.slice(0, exe.indexOf(".app/") + 4)], { stdio: "ignore", timeout: 4000 });
       } catch {}
+    }
+    // Windows lets Chrome only flash its taskbar button from bringToFront.
+    if (process.platform === "win32") {
+      const title = (this.active && this.active.nav && this.active.nav.title) || "";
+      const ok = await platform.raiseWindowOf(`--user-data-dir=${PROFILE}`, title);
+      if (!ok) log("could not bring the Chrome window to the front");
     }
   }
 
