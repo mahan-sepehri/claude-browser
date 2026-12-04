@@ -1,0 +1,55 @@
+name: release
+
+# Push a tag like v0.35.2 (matching package.json's version) to publish
+# the same .vsix to the VS Code Marketplace and Open VSX.
+# VS Code Marketplace: Trusted Publishing (GitHub OIDC), no token. The policy on
+#   marketplace.visualstudio.com/manage/publishers/mahan-sepehri/trustedpublishing
+#   names this repo and this file (release.yml); renaming the file breaks it.
+# Open VSX: secret OVSX_PAT (open-vsx.org access token); skipped if not set.
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+
+      - name: Tag matches package.json
+        run: |
+          v="v$(node -p "require('./package.json').version")"
+          [ "$v" = "$GITHUB_REF_NAME" ] || { echo "Tag $GITHUB_REF_NAME does not match package.json $v"; exit 1; }
+
+      - name: Syntax check and unit tests
+        run: |
+          for f in extension.js mcp/server.js daemon/*.js; do node --check "$f"; done
+          npm test
+
+      - name: Package
+        run: npx --yes @vscode/vsce@4 package -o "sidepick-${GITHUB_REF_NAME#v}.vsix"
+
+      - name: Publish to VS Code Marketplace
+        run: npx --yes @vscode/vsce@4 publish --oidc -i sidepick-*.vsix
+
+      - name: Publish to Open VSX
+        env:
+          OVSX_PAT: ${{ secrets.OVSX_PAT }}
+        if: env.OVSX_PAT != ''
+        run: npx --yes ovsx@0 publish sidepick-*.vsix
+
+      - name: GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" sidepick-*.vsix --title "$GITHUB_REF_NAME" --notes "See CHANGELOG.md" || gh release upload "$GITHUB_REF_NAME" sidepick-*.vsix --clobber

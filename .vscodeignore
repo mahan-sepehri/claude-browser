@@ -10,3 +10,4 @@ HANDOFF.md
 *.vsix
 dev/**
 test/**
+.gitignore
