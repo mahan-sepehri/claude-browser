@@ -22,7 +22,10 @@ const electron = process.argv[2] || "";
 
 async function main() {
   const cli = platform.findClaude();
-  if (!cli) throw new Error("claude CLI not found on PATH");
+  if (!cli) {
+    const probe = await platform.runCli(process.platform === "win32" ? "where.exe" : "sh", process.platform === "win32" ? ["claude"] : ["-c", "command -v claude"]);
+    throw new Error(`claude CLI not found. Lookup said (${probe.code}): ${probe.out}\nPATH=${process.env.PATH}`);
+  }
   console.log("claude CLI:", cli);
   const cases = [{ name: "sidepick-ci-node", nodePath: platform.findNode("") || process.execPath, env: {} }];
   if (electron) cases.push({ name: "sidepick-ci-electron", nodePath: electron, env: { ELECTRON_RUN_AS_NODE: "1" } });

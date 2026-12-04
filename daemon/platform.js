@@ -15,7 +15,8 @@ const IS_WIN = process.platform === "win32";
 function which(cmd, { isWin = IS_WIN } = {}) {
   try {
     if (isWin) {
-      const out = execFileSync("where.exe", [cmd], { encoding: "utf8", timeout: 4000, windowsHide: true });
+      // A busy machine (antivirus scanning, first logon) can take seconds here.
+      const out = execFileSync("where.exe", [cmd], { encoding: "utf8", timeout: 15000, windowsHide: true });
       const hits = out.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
       // `where` also lists npm's extensionless sh scripts: prefer what Windows can run.
       return pickWindowsHit(hits);
@@ -59,7 +60,13 @@ function findNode(custom) {
 // The `claude` CLI on this machine, or "".
 function findClaude() {
   const home = os.homedir();
-  const known = IS_WIN ? [path.join(home, ".local", "bin", "claude.exe")] : [path.join(home, ".local", "bin", "claude"), path.join(home, ".claude", "local", "claude")];
+  const known = IS_WIN
+    ? [
+        path.join(home, ".local", "bin", "claude.exe"), // the native installer
+        process.env.APPDATA && path.join(process.env.APPDATA, "npm", "claude.cmd"), // npm install -g, default prefix
+        process.env.npm_config_prefix && path.join(process.env.npm_config_prefix, "claude.cmd"),
+      ].filter(Boolean)
+    : [path.join(home, ".local", "bin", "claude"), path.join(home, ".claude", "local", "claude")];
   const p = which("claude");
   if (p) return p;
   return known.find(k => fs.existsSync(k)) || "";
