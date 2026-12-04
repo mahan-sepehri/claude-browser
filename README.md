@@ -17,6 +17,10 @@ You and Claude see and drive the same tab. Point at anything on the page, and Cl
 
 <br>
 
+https://github.com/user-attachments/assets/2bd13403-87bb-4067-b45f-41e20c832765
+
+<br>
+
 <img src="docs/images/hero.jpg" alt="Claude Code chat in the editor on the left, the shared Chrome window on the right with its toolbar and an element picked" width="100%">
 
 </div>
