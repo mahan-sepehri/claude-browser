@@ -7,6 +7,11 @@
 **A shared browser for Claude Code, next to VS Code and Cursor.**
 You and Claude see and drive the same tab. Point at anything on the page, and Claude knows exactly which element and which line of code you mean.
 
+[![VS Code Marketplace](https://vsmarketplacebadges.dev/version-short/mahan-sepehri.sidepick.svg?label=VS%20Code%20Marketplace&color=007ACC)](https://marketplace.visualstudio.com/items?itemName=mahan-sepehri.sidepick)
+[![Open VSX](https://img.shields.io/open-vsx/v/mahan-sepehri/sidepick?label=Open%20VSX&color=a60ee5)](https://open-vsx.org/extension/mahan-sepehri/sidepick)
+[![Installs](https://vsmarketplacebadges.dev/installs-short/mahan-sepehri.sidepick.svg?label=installs)](https://marketplace.visualstudio.com/items?itemName=mahan-sepehri.sidepick)
+[![Open VSX downloads](https://img.shields.io/open-vsx/dt/mahan-sepehri/sidepick?label=Open%20VSX%20downloads)](https://open-vsx.org/extension/mahan-sepehri/sidepick)
+<br>
 [![Works with Claude Code for VS Code](https://img.shields.io/badge/works%20with-Claude%20Code%20for%20VS%20Code-d97757)](https://marketplace.visualstudio.com/items?itemName=anthropic.claude-code)
 [![VS Code](https://img.shields.io/badge/VS%20Code-1.90%2B-007ACC?logo=visualstudiocode&logoColor=white)](https://code.visualstudio.com/)
 [![Cursor](https://img.shields.io/badge/Cursor-supported-000000)](https://cursor.com/)
@@ -46,21 +51,51 @@ Built for the official **[Claude Code for VS Code](https://marketplace.visualstu
 
 **You need:** VS Code 1.90+ or Cursor, the [Claude Code extension](https://marketplace.visualstudio.com/items?itemName=anthropic.claude-code), and [Node.js](https://nodejs.org/) 18+.
 
-### Option A: let your agent do it
+### Option A: from the extension store (recommended)
+
+Search **Sidepick** in the Extensions view and click **Install**. Store installs update themselves.
+
+| Editor | Store | Link |
+|---|---|---|
+| VS Code | VS Code Marketplace | [mahan-sepehri.sidepick](https://marketplace.visualstudio.com/items?itemName=mahan-sepehri.sidepick) |
+| Cursor, VSCodium, Windsurf | Open VSX | [mahan-sepehri/sidepick](https://open-vsx.org/extension/mahan-sepehri/sidepick) |
+
+Or from a terminal:
+
+```bash
+code --install-extension mahan-sepehri.sidepick
+```
+
+```bash
+cursor --install-extension mahan-sepehri.sidepick
+```
+
+The first time you install anything from a new publisher, VS Code asks whether you trust it. That's normal for every publisher you haven't used before, and it only asks once.
+
+### Option B: let your agent do it
 
 Paste this into Claude Code:
 
 ```text
 Install the Sidepick extension for me:
-1. Download the latest sidepick-*.vsix from https://github.com/mahan-sepehri/sidepick/releases/latest
-2. Install it with `cursor --install-extension <file>` if I'm in Cursor, otherwise `code --install-extension <file>`.
-3. Register its MCP server with Claude Code at user scope:
+1. Install it from the extension store: `cursor --install-extension mahan-sepehri.sidepick` if I'm in Cursor, otherwise `code --install-extension mahan-sepehri.sidepick`.
+2. Register its MCP server with Claude Code at user scope:
    claude mcp add --scope user sidepick -- node ~/.sidepick/mcp-server.js
    (that file is created when the extension first starts; if it's missing, ask me to reload the editor window first)
-4. Tell me to run "Developer: Reload Window" and start a new Claude Code session.
+3. Tell me to run "Developer: Reload Window" and start a new Claude Code session.
 ```
 
-### Option B: by hand
+### After installing
+
+1. **Connect it to Claude Code:** after a reload, Sidepick asks *"Register its browser tools with Claude Code?"* → click **Register**. (Or run **Sidepick: Register MCP Server with Claude Code** from the Command Palette.)
+2. **Open it:** <kbd>Ctrl</kbd>+<kbd>⌘</kbd>+<kbd>B</kbd> on macOS, <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>B</kbd> on Windows/Linux, or click **🌐 Browser** in the status bar.
+3. **Start a new Claude Code session** so it picks up the `browser_*` tools. Try: *"open localhost:3000 and tell me what's broken"*.
+
+> On first start the engine downloads its own Chromium ("Chrome for Testing", about 200 MB, once) into `~/.sidepick/chromium`. Until then it uses an installed Chrome, Edge or Brave if there is one.
+
+### Option C: from a .vsix file
+
+For machines that can't reach the stores. A `.vsix` install doesn't update itself.
 
 1. **Download** `sidepick-<version>.vsix` from the [latest release](https://github.com/mahan-sepehri/sidepick/releases/latest).
 2. **Install it:** in the editor, open the Command Palette → **Extensions: Install from VSIX…** and pick the file. Or from a terminal:
@@ -73,13 +108,9 @@ Install the Sidepick extension for me:
    cursor --install-extension sidepick-*.vsix
    ```
 
-3. **Connect it to Claude Code:** after a reload, Sidepick asks *"Register its browser tools with Claude Code?"* → click **Register**. (Or run **Sidepick: Register MCP Server with Claude Code** from the Command Palette.)
-4. **Open it:** <kbd>Ctrl</kbd>+<kbd>⌘</kbd>+<kbd>B</kbd> on macOS, <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>B</kbd> on Windows/Linux, or click **🌐 Browser** in the status bar.
-5. **Start a new Claude Code session** so it picks up the `browser_*` tools. Try: *"open localhost:3000 and tell me what's broken"*.
+3. Then follow [After installing](#after-installing).
 
-> On first start the engine downloads its own Chromium ("Chrome for Testing", about 200 MB, once) into `~/.sidepick/chromium`. Until then it uses an installed Chrome, Edge or Brave if there is one.
-
-### Option C: from source
+### Option D: from source
 
 ```bash
 git clone https://github.com/mahan-sepehri/sidepick.git
@@ -242,6 +273,18 @@ No. Everything runs locally: the engine binds to `127.0.0.1` with a token, and p
 <summary><b>Claude doesn't see the browser tools.</b></summary>
 
 Start a *new* Claude Code session after registering. Check with `claude mcp list` that `sidepick` is listed; if not, run **Sidepick: Register MCP Server with Claude Code**. Engine logs are in `~/.sidepick/engine.log`.
+</details>
+
+<details>
+<summary><b>VS Code asked whether I trust the publisher. Is that normal?</b></summary>
+
+Yes. Since VS Code 1.97, the first install from any publisher you haven't used before asks you to confirm you trust it. It asks once per publisher; updates don't ask again. Sidepick is published as `mahan-sepehri`, from the [source in this repository](https://github.com/mahan-sepehri/sidepick) by its [release workflow](.github/workflows/release.yml).
+</details>
+
+<details>
+<summary><b>I installed a .vsix before. Should I switch to the store version?</b></summary>
+
+Yes, so you get updates: uninstall Sidepick, reload the window, then install it from the Extensions view. Your settings, logins and the downloaded Chromium stay in `~/.sidepick`.
 </details>
 
 <details>
